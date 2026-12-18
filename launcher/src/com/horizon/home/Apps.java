@@ -42,13 +42,13 @@ final class Apps {
     private static final Set<String> HIDDEN = new HashSet<>();
     /** Default order before the launcher has learned what you use. */
     static final String[] SEED = {
-            "com.nuvio.tv", "com.google.android.youtube.tv", "com.amazon.amazonvideo.livingroom",
+            "com.nuvio.app", "com.nuvio.tv", "com.google.android.youtube.tv", "com.amazon.amazonvideo.livingroom",
             "in.startv.hotstar", "com.crunchyroll.crunchyroid", "com.stremio.one", "com.fancode.tv",
             "com.google.android.youtube.tvmusic", "com.nvidia.geforcenow", "com.redphx.betterxc",
             "net.gtvbox.videoplayer", "com.google.android.videos"};
 
     static {
-        String[] watch = {"com.nuvio.tv", "com.google.android.youtube.tv", "com.amazon.amazonvideo.livingroom",
+        String[] watch = {"com.nuvio.app", "com.nuvio.tv", "com.google.android.youtube.tv", "com.amazon.amazonvideo.livingroom",
                 "in.startv.hotstar", "com.crunchyroll.crunchyroid", "com.fancode.tv", "com.stremio.one",
                 "com.google.android.videos", "com.ted.android.tv", "net.gtvbox.videoplayer", "com.netflix.ninja",
                 "com.graymatrix.did", "com.sonyliv", "com.jio.jioplay.tv", "com.disney.disneyplus",
@@ -57,7 +57,7 @@ final class Apps {
                 "com.apple.atve.androidtv.appletv", "com.xgimi.gimiplayer", "com.zee5.tv", "com.sonyliv.tv"};
         String[] play = {"com.nvidia.geforcenow", "com.redphx.betterxc", "com.google.android.play.games",
                 "com.microsoft.xcloud", "com.valvesoftware.steamlink", "com.retroarch", "com.moonlight_stream.moonlight"};
-        String[] listen = {"com.google.android.youtube.tvmusic", "com.soundcloud.android", "com.xgimi.doubanfm",
+        String[] listen = {"com.music.bitchord.tv", "com.google.android.youtube.tvmusic", "com.soundcloud.android", "com.xgimi.doubanfm",
                 "com.spotify.tv.android", "com.jio.media.jiobeats", "com.gaana", "com.amazon.music.tv",
                 "com.apple.android.music", "com.audible.application"};
         String[] tools = {"com.esaba.downloader", "net.gtvbox.installer", "com.xgimi.filemanager",
@@ -76,22 +76,26 @@ final class Apps {
     private Apps() {}
 
     static List<App> load(Context c) {
+        return load(c, false);
+    }
+
+    static List<App> load(Context c, boolean includeHidden) {
         PackageManager pm = c.getPackageManager();
         SharedPreferences prefs = U.prefs(c);
         Map<String, App> map = new LinkedHashMap<>();
         Intent tv = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER);
-        for (ResolveInfo ri : pm.queryIntentActivities(tv, 0)) add(c, pm, prefs, map, ri);
+        for (ResolveInfo ri : pm.queryIntentActivities(tv, 0)) add(c, pm, prefs, map, ri, includeHidden);
         Intent phone = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
-        for (ResolveInfo ri : pm.queryIntentActivities(phone, 0)) add(c, pm, prefs, map, ri);
+        for (ResolveInfo ri : pm.queryIntentActivities(phone, 0)) add(c, pm, prefs, map, ri, includeHidden);
         List<App> out = new ArrayList<>(map.values());
         Collections.sort(out, (a, b) -> a.label.compareToIgnoreCase(b.label));
         return out;
     }
 
-    private static void add(Context c, PackageManager pm, SharedPreferences prefs, Map<String, App> map, ResolveInfo ri) {
+    private static void add(Context c, PackageManager pm, SharedPreferences prefs, Map<String, App> map, ResolveInfo ri, boolean includeHidden) {
         if (ri.activityInfo == null) return;
         String pkg = ri.activityInfo.packageName;
-        if (map.containsKey(pkg) || HIDDEN.contains(pkg) || prefs.getBoolean("hide_" + pkg, false)) return;
+        if (map.containsKey(pkg) || HIDDEN.contains(pkg) || (!includeHidden && prefs.getBoolean("hide_" + pkg, false))) return;
         App a = new App();
         a.pkg = pkg;
         a.component = new ComponentName(pkg, ri.activityInfo.name);

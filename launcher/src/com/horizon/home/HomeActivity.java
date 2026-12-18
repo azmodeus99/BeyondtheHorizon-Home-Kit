@@ -11,6 +11,7 @@ import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
+import android.graphics.ImageDecoder;
 import android.graphics.drawable.AnimatedImageDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -36,6 +37,7 @@ import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -64,7 +66,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     private Shade shade;
 
     // top bar
-    private TextView clock, weatherText, privacyText, memText;
+    private TextView profileText, clock, weatherText, privacyText, memText;
     private FrameLayout memBar;
     private View memFill;
     private final Runnable memTick = new Runnable() {
@@ -73,20 +75,33 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             if (started) U.MAIN.postDelayed(this, 15000);
         }
     };
-    private Icon weatherIcon, wifiIcon, privacyIcon;
+    private Icon weatherIcon, wifiIcon, privacyIcon, nightIcon, memIcon;
+    private View nightBtn, memBtn, privBtn;
+    private boolean memHigh, topBarAutoHidden;
+    private final Runnable autoHideTopBar = this::hideTopBarNow;
 
     // hero
-    private LinearLayout hero;
+    private LinearLayout cwPage, heroHost, hero;
     private TextView heroLabel, heroTitle, heroLine, heroRemaining;
     private ImageView heroLogo;
     private LinearLayout heroProgRow;
     private View heroProgFill;
     private Object heroKey;
-    private int heroToken;
+    private Bitmap currentHeroBm, lastPage1Bm;
+    private Integer lastPage1Glow;
+    private int heroToken, page2BgToken;
+    private boolean cwHeroVisible, cwFocusedOnce;
 
-    // rows
-    private LinearLayout cwBlock, cwRow, svcRow, appsRow;
-    private TextView cwCount, cwTonight;
+    // 2-page fade deck (Page 1: Continue Watching + Hero, Page 2: Streaming Services / All Apps / AI Picks)
+    private FrameLayout pageDeck, page2Wrap;
+    private ImageView page2Bg;
+    private ViewGroup[] pages;
+    private int activePage = 0, pageAnimToken;
+    private LinearLayout profileBtn;
+    private LinearLayout cwBlock, cwRow, svcRow, appsRow, aiBlock, aiRow;
+    private TextView cwCount, cwTonight, aiSub;
+    private LinearLayout page2;
+    private PosterScreensaverView ambientSaver;
     private int defaultFocusId = View.NO_ID;
     private boolean firstFocusDone;
 
@@ -95,6 +110,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     private Nuvio.Result nuvio;
     private long nuvioAt;
     private final List<Nuvio.Item> cwItems = new ArrayList<>();
+    private List<AiPicks.Pick> aiData = new ArrayList<>();
 
     // state
     private boolean ambient, started, coldStart = true, swallowUp, receiversOn;
@@ -149,19 +165,41 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         updateClock();
         updateNetwork();
         updatePrivacy();
+        updateNightButton();
+        NightFilter.apply(this);
         loadWeather();
+        BetterPosters.loadSlideshow(this, false, slides -> {
+            // Warm cache for the 4s BetterPosters screensaver + fallback backdrop when Continue Watching is empty
+            if (cwItems.isEmpty() && currentHeroBm == null && slides != null && !slides.isEmpty()) {
+                String bg = slides.get(0).background;
+                if (!TextUtils.isEmpty(bg)) Img.load(this, Img.sized(bg, "w1280"), WALL_W, bm -> {
+                    if (bm != null && currentHeroBm == null) {
+                        currentHeroBm = bm;
+                        lastPage1Bm = bm;
+                        Glass.setBackdrop(bm);
+                        if (wall != null) wall.show(bm);
+                        refreshPage2Bg();
+                    }
+                });
+            }
+        });
         if (NextDnsStats.configured(this)) U.IO.execute(() -> { NextDnsStats.load(getApplicationContext()); U.MAIN.post(this::updatePrivacy); });
         startBackground();
         U.MAIN.removeCallbacks(idleTick);
         U.MAIN.postDelayed(idleTick, 10000);
         U.MAIN.removeCallbacks(memTick);
         U.MAIN.post(memTick);
+        showTopBarAndScheduleHide(false);
     }
 
     @Override protected void onResume() {
         super.onResume();
         lastInput = System.currentTimeMillis();
+        V.loadTheme(this);
+        Glass.invalidateAll();
         if (System.currentTimeMillis() - nuvioAt > 45000) loadNuvio();
+        if (currentHeroBm != null) Glass.setBackdrop(currentHeroBm);
+        showTopBarAndScheduleHide(true);
     }
 
     @Override protected void onStop() {
@@ -173,6 +211,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         U.MAIN.removeCallbacks(idleTick);
         U.MAIN.removeCallbacks(memTick);
         U.MAIN.removeCallbacks(resumeWall);
+        U.MAIN.removeCallbacks(autoHideTopBar);
         unregisterReceivers();
         if (ambient) exitAmbient(false);
     }
@@ -200,6 +239,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
 
     @Override public void onBackPressed() {
         if (ambient) { exitAmbient(true); return; }
+        if (activePage != homePage()) { focusDefault(); return; }
         View f = getCurrentFocus();
         if (f != null && f.getId() != defaultFocusId) focusDefault(); else enterAmbient();
     }
@@ -221,7 +261,68 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             U.MAIN.removeCallbacks(resumeWall);
             U.MAIN.postDelayed(resumeWall, 1500);
         }
+        if (e.getAction() == KeyEvent.ACTION_DOWN && handlePageDpad(e.getKeyCode())) return true;
         return super.dispatchKeyEvent(e);
+    }
+
+    /** Deterministic 1-press Up/Down navigation across the 2 fade-in/fade-out Home pages. */
+    private boolean handlePageDpad(int keyCode) {
+        if (keyCode != KeyEvent.KEYCODE_DPAD_DOWN && keyCode != KeyEvent.KEYCODE_DPAD_UP) return false;
+        View f = getCurrentFocus();
+        if (f == null) return false;
+
+        if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+            if (isDescendant(topBar, f)) {
+                View t = activePage == 0 ? firstChild(cwRow) : firstChild(svcRow);
+                if (t != null) { t.requestFocus(); return true; }
+            }
+            if (activePage == 0 && isDescendant(cwRow, f)) {
+                showPage(1, true, firstChild(svcRow));
+                return true;
+            }
+            if (activePage == 1) {
+                if (isDescendant(svcRow, f)) {
+                    View t = firstChild(appsRow);
+                    if (t != null) { t.requestFocus(); return true; }
+                } else if (isDescendant(appsRow, f)) {
+                    View t = firstChild(aiRow);
+                    if (t != null) { t.requestFocus(); return true; }
+                    return true;
+                } else if (isDescendant(aiRow, f)) {
+                    return true; // already at bottom of Page 2
+                }
+            }
+        } else { // KEYCODE_DPAD_UP
+            if (activePage == 0 && isDescendant(cwRow, f)) {
+                showTopBarAndScheduleHide(true);
+                if (profileBtn != null) { profileBtn.requestFocus(); return true; }
+            }
+            if (activePage == 1) {
+                if (isDescendant(svcRow, f)) {
+                    if (!cwItems.isEmpty()) {
+                        showPage(0, true, firstChild(cwRow));
+                        return true;
+                    }
+                    showTopBarAndScheduleHide(true);
+                    if (profileBtn != null) { profileBtn.requestFocus(); return true; }
+                } else if (isDescendant(appsRow, f)) {
+                    View t = firstChild(svcRow);
+                    if (t != null) { t.requestFocus(); return true; }
+                } else if (isDescendant(aiRow, f)) {
+                    View t = firstChild(appsRow);
+                    if (t != null) { t.requestFocus(); return true; }
+                }
+            }
+        }
+        return false;
+    }
+
+    private View firstChild(ViewGroup g) {
+        return (g != null && g.getChildCount() > 0) ? g.getChildAt(0) : null;
+    }
+
+    private int homePage() {
+        return cwItems.isEmpty() ? 1 : 0;
     }
 
     @Override public void onSharedPreferenceChanged(SharedPreferences p, String key) {
@@ -235,7 +336,17 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         } else if (U.P_SCENE_SECS.equals(key) || U.P_SCENES_OFF.equals(key) || U.P_LIFT.equals(key) || U.P_SOUND.equals(key)) {
             if (player != null) { player.stop(); configurePlayer(); if (started) player.start(false); }
         } else if (U.P_NAME.equals(key) || U.P_GREET.equals(key)) {
-            if (heroKey == null) showGreeting();
+            updateProfileLabel();
+        } else if (V.P_PILL_STYLE.equals(key)) {
+            V.loadTheme(this);
+            Glass.invalidateAll();
+        } else if ("auto_hide_topbar".equals(key)) {
+            showTopBarAndScheduleHide(true);
+        } else if ("hero_black_tint".equals(key)) {
+            if (currentHeroBm != null && cwHeroVisible && shade != null) {
+                shade.setBlurred(currentHeroBm, V.BG, lastPage1Glow, heroBlackTint());
+            }
+            refreshPage2Bg();
         } else if (U.P_HERO_FILL.equals(key) || "tmdb_key".equals(key)) {
             loadNuvio();
             fillRows();
@@ -259,6 +370,22 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         if (nm != null) U.prefs(this).edit().putString(U.P_NAME, nm.trim()).apply();
         String lt = i.getStringExtra("livetv");   // your Live TV addon link (without /manifest.json)
         if (lt != null) U.prefs(this).edit().putString(GuideActivity.P_SRC, lt.trim().replaceAll("/manifest\\.json$", "")).apply();
+        if (i.hasExtra("black_tint")) U.prefs(this).edit().putBoolean("hero_black_tint", i.getBooleanExtra("black_tint", false)).apply();
+        String tu = i.getStringExtra("trakt_user"), tid = i.getStringExtra("trakt_id"), tsec = i.getStringExtra("trakt_secret");
+        if (tu != null || tid != null || tsec != null) {
+            SharedPreferences.Editor ed = U.prefs(this).edit();
+            if (tu != null) ed.putString(WatchlistStore.P_TRAKT_USER, tu.trim());
+            if (tid != null) ed.putString(WatchlistStore.P_TRAKT_ID, tid.trim());
+            if (tsec != null) ed.putString(WatchlistStore.P_TRAKT_SECRET, tsec.trim());
+            ed.apply();
+            WatchlistStore.clearCache();
+        }
+        if (i.getBooleanExtra("open_watchlist", false)) startActivity(new Intent(this, WatchlistActivity.class));
+        if (i.getBooleanExtra("open_sports", false)) startActivity(new Intent(this, SportsHubActivity.class));
+    }
+
+    private boolean heroBlackTint() {
+        return prefs != null && prefs.getBoolean("hero_black_tint", false);
     }
 
     private void askPermissions() {
@@ -295,6 +422,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         if (artMode()) {
             wall = new HeroWall(this);
             wall.setDriftMs(24000);
+            wall.setAlpha(0f);
             root.addView(wall, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
         } else {
             player = new ScenePlayer(this);
@@ -314,26 +442,189 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
 
         ui = new FrameLayout(this);
         root.addView(ui, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
+
+        ambientSaver = new PosterScreensaverView(this);
+        ambientSaver.setVisibility(View.GONE);
+        ambientSaver.setAlpha(0f);
+        root.addView(ambientSaver, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
+
+        // 4-Page Full-Viewport Crossfade Deck (fade-in / fade-out transitions instead of vertical scrolling)
+        pageDeck = new FrameLayout(this);
+        pageDeck.setClipChildren(false);
+        pageDeck.setClipToPadding(false);
+        ui.addView(pageDeck, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
+
+        int topReserve = V.dp(74 + (EDGE - 48) / 2);
+
+        // Page 0 (100% viewport): Top Bar + cinematic Hero + Continue watching pills
+        cwPage = new LinearLayout(this);
+        cwPage.setOrientation(LinearLayout.VERTICAL);
+        cwPage.setGravity(Gravity.BOTTOM);
+        cwPage.setClipChildren(false);
+        cwPage.setClipToPadding(false);
+        cwPage.setPadding(0, topReserve, 0, V.dp(30 + (EDGE - 48) / 2));
+        pageDeck.addView(cwPage, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
+
+        heroHost = new LinearLayout(this);
+        heroHost.setOrientation(LinearLayout.VERTICAL);
+        heroHost.setClipChildren(false);
+        buildHero(heroHost);
+        heroHost.addView(space(22));
+        hero.setAlpha(0f);
+        cwPage.addView(heroHost, new LinearLayout.LayoutParams(U.MATCH, U.WRAP));
+
+        buildContinue(cwPage);
+
+        // Page 1 (100% viewport): 100% Gaussian-blurred Page 1 background + Streaming services / Apps / AI Picks
+        page2Wrap = new FrameLayout(this);
+        page2Wrap.setClipChildren(true);
+        page2Wrap.setBackgroundColor(V.BG);
+
+        page2Bg = V.image(this, ImageView.ScaleType.CENTER_CROP);
+        page2Wrap.addView(page2Bg, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
+
+        page2 = new LinearLayout(this);
+        page2.setOrientation(LinearLayout.VERTICAL);
+        page2.setGravity(Gravity.CENTER_VERTICAL);
+        page2.setClipChildren(false);
+        page2.setClipToPadding(false);
+        page2.setPadding(0, V.dp(24), 0, V.dp(24));
+        buildServices(page2);
+        page2.addView(space(24));
+        buildApps(page2);
+        page2.addView(space(26));
+        buildAiPicks(page2);
+        page2Wrap.addView(page2, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
+        pageDeck.addView(page2Wrap, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
+
+        pages = new ViewGroup[] {cwPage, page2Wrap};
+        activePage = 0;
+        for (int i = 0; i < pages.length; i++) {
+            boolean show = (i == activePage);
+            pages[i].setVisibility(show ? View.VISIBLE : View.INVISIBLE);
+            pages[i].setAlpha(show ? 1f : 0f);
+            pages[i].setDescendantFocusability(show ? ViewGroup.FOCUS_AFTER_DESCENDANTS : ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        }
+
+        // Top Bar sits cleanly above pageDeck on the Home page and fades out on other pages
         buildTopBar();
 
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.setClipChildren(false);
-        col.setClipToPadding(false);
-        ui.addView(col, U.flp(U.MATCH, U.WRAP, Gravity.BOTTOM, 0, 0, 0, 0));
-        col.setPadding(0, 0, 0, V.dp(22 + (EDGE - 48) / 2));
-        buildHero(col);
-        col.addView(space(24));
-        buildContinue(col);
-        buildServices(col);
-        col.addView(space(14));
-        buildApps(col);
-        showGreeting();
+        cwHeroVisible = false;
+        cwFocusedOnce = false;
         updateClock();
         updateNetwork();
         updatePrivacy();
         updateMemory();
         loadWeather();
+    }
+
+    private boolean isTopBarPage() {
+        return activePage == homePage();
+    }
+
+    private boolean autoHideTopBarOn() {
+        return prefs != null && prefs.getBoolean("auto_hide_topbar", true);
+    }
+
+    private void hideTopBarNow() {
+        if (!started || topBar == null || !autoHideTopBarOn()) return;
+        if (topBar.hasFocus() || !isTopBarPage()) return;
+        topBarAutoHidden = true;
+        topBar.animate().cancel();
+        topBar.animate().alpha(0f).translationY(-V.dpf(18)).setDuration(320)
+                .setInterpolator(new DecelerateInterpolator()).start();
+    }
+
+    private void showTopBarAndScheduleHide(boolean animate) {
+        if (topBar == null) return;
+        U.MAIN.removeCallbacks(autoHideTopBar);
+        if (!isTopBarPage()) {
+            if (topBar instanceof ViewGroup) ((ViewGroup) topBar).setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+            topBar.animate().cancel();
+            if (animate) topBar.animate().alpha(0f).setDuration(180).start();
+            else topBar.setAlpha(0f);
+            return;
+        }
+        if (topBar instanceof ViewGroup) ((ViewGroup) topBar).setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+        topBarAutoHidden = false;
+        topBar.animate().cancel();
+        if (animate) {
+            topBar.animate().alpha(1f).translationY(0f).setDuration(200)
+                    .setInterpolator(new DecelerateInterpolator()).start();
+        } else {
+            topBar.setAlpha(1f);
+            topBar.setTranslationY(0f);
+        }
+        if (autoHideTopBarOn() && !topBar.hasFocus()) {
+            U.MAIN.postDelayed(autoHideTopBar, 3000);
+        }
+    }
+
+    /** Smooth Fade-Out / Fade-In crossfade between the 4 full-viewport pages. */
+    private void showPage(int targetIdx, boolean animate, final View focusTarget) {
+        if (pages == null || pages.length == 0) return;
+        if (targetIdx == 0 && cwItems.isEmpty()) targetIdx = 1;
+        targetIdx = Math.max(0, Math.min(pages.length - 1, targetIdx));
+
+        final int prev = activePage;
+        final boolean changed = (targetIdx != prev);
+        activePage = targetIdx;
+        final int tok = ++pageAnimToken;
+
+        if (changed) {
+            stopGif();
+            final ViewGroup out = pages[prev];
+            final ViewGroup in = pages[targetIdx];
+
+            out.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+            in.setVisibility(View.VISIBLE);
+            in.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+            in.bringToFront();
+
+            if (animate) {
+                out.animate().cancel();
+                out.animate().alpha(0f).setDuration(200)
+                        .setInterpolator(new DecelerateInterpolator())
+                        .withEndAction(() -> { if (tok == pageAnimToken && activePage != prev) out.setVisibility(View.INVISIBLE); })
+                        .start();
+                in.animate().cancel();
+                in.setAlpha(0f);
+                in.animate().alpha(1f).setDuration(260)
+                        .setInterpolator(new DecelerateInterpolator())
+                        .start();
+            } else {
+                out.animate().cancel();
+                out.setAlpha(0f);
+                out.setVisibility(View.INVISIBLE);
+                in.animate().cancel();
+                in.setAlpha(1f);
+            }
+        } else {
+            pages[targetIdx].setVisibility(View.VISIBLE);
+            pages[targetIdx].setAlpha(1f);
+            pages[targetIdx].setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+        }
+
+        // Sync topBar + Page 1 hero state
+        showTopBarAndScheduleHide(animate);
+        setContinueHeroVisible(targetIdx == 0);
+        if (focusTarget != null) {
+            focusTarget.post(focusTarget::requestFocus);
+        }
+    }
+
+    private void refreshPage2Bg() {
+        if (page2Bg == null || lastPage1Bm == null || lastPage1Bm.isRecycled()) return;
+        final Bitmap src = lastPage1Bm;
+        final Integer glow = lastPage1Glow;
+        final boolean bt = heroBlackTint();
+        final int tok = ++page2BgToken;
+        U.IO.execute(() -> {
+            final Bitmap blurred = Shade.bakeFullBlur(src, 320, 180, V.BG, glow, bt);
+            U.MAIN.post(() -> {
+                if (tok == page2BgToken && page2Bg != null && blurred != null) page2Bg.setImageBitmap(blurred);
+            });
+        });
     }
 
     private View space(float dp) {
@@ -352,20 +643,45 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         ((FrameLayout.LayoutParams) bar.getLayoutParams()).topMargin = V.dp(26 + (EDGE - 48) / 2);
         bar.setPadding(V.dp(EDGE), 0, V.dp(EDGE), 0);
 
-        // Left: Horizon menu pill (customise Home)
+        // Left: User profile pill (name + user icon, opens Home settings) + Sports Hub tab (Football icon)
         LinearLayout menu = V.pill(this, 34, 12, 12);
-        Icon mi = new Icon(this, Icon.ORBIT);
-        menu.addView(mi, new LinearLayout.LayoutParams(V.dp(14), V.dp(14)));
-        TextView mt = V.text(this, "horizon", 15, 800, V.TEXT);
-        mt.setLetterSpacing(-0.02f);
-        menu.addView(mt, lp(U.WRAP, U.WRAP, 7, 0, 6, 0));
+        profileBtn = menu;
+        Icon mi = new Icon(this, Icon.USER);
+        menu.addView(mi, new LinearLayout.LayoutParams(V.dp(15), V.dp(15)));
+        profileText = V.text(this, profileName(), 14.5f, 800, V.TEXT);
+        profileText.setSingleLine(true);
+        menu.addView(profileText, lp(U.WRAP, U.WRAP, 7, 0, 6, 0));
+        updateProfileLabel();
         Icon chev = new Icon(this, Icon.CHEVRON_DOWN);
         menu.addView(chev, new LinearLayout.LayoutParams(V.dp(11), V.dp(11)));
         V.tint(menu, V.TEXT);
-        menu.setContentDescription("Customise Home");
+        menu.setContentDescription("Profile and settings");
         menu.setOnClickListener(v -> startActivity(new Intent(this, SettingsActivity.class)));
+
+        LinearLayout sportsTab = V.pill(this, 34, 14, 14);
+        final ImageView spLogo = V.image(this, ImageView.ScaleType.FIT_CENTER);
+        spLogo.setTag(V.R_TINT_IMG, Boolean.TRUE);
+        sportsTab.addView(spLogo, new LinearLayout.LayoutParams(V.dp(86), V.dp(17)));
+        U.IO.execute(() -> {
+            Bitmap bm = null;
+            try (java.io.InputStream is = getAssets().open("sports_hub_logo.png")) {
+                bm = android.graphics.BitmapFactory.decodeStream(is);
+            } catch (Throwable ignored) {}
+            final Bitmap fbm = bm;
+            U.MAIN.post(() -> {
+                if (fbm != null) {
+                    spLogo.setImageBitmap(fbm);
+                    V.tint(sportsTab, sportsTab.hasFocus() ? V.onThemeColor() : V.TEXT);
+                }
+            });
+        });
+        V.tint(sportsTab, V.TEXT);
+        sportsTab.setContentDescription("Sports Hub");
+        sportsTab.setOnClickListener(v -> startActivity(new Intent(this, SportsHubActivity.class)));
+
         LinearLayout left = U.row(this);
         left.addView(menu, new LinearLayout.LayoutParams(U.WRAP, V.dp(34)));
+        left.addView(sportsTab, lp(U.WRAP, V.dp(34), 10, 0, 0, 0));
         bar.addView(left, U.flp(U.WRAP, U.WRAP, Gravity.START | Gravity.CENTER_VERTICAL));
 
         // Centre: clock + weather
@@ -381,51 +697,104 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         mid.addView(weatherText);
         left.addView(mid, lp(U.WRAP, U.WRAP, 22, 0, 0, 0));
 
-        // Memory: free RAM, refreshed every 15 s (fixed width so updates never re-layout the page)
-        final LinearLayout memRow = V.pill(this, 30, 12, 12);
-        memText = V.text(this, "", 11, 500, U.alpha(V.TEXT, 0.75f));
-        memText.setSingleLine(true);
-        memBar = new FrameLayout(this);
-        memBar.setBackground(V.shape(0x33FFFFFF, 2, 0));
-        memFill = new View(this);
-        memFill.setPivotX(0);
-        memFill.setBackground(V.shape(V.accent(), 2, 0));
-        memBar.addView(memFill, new FrameLayout.LayoutParams(V.dp(36), U.MATCH));
-        memRow.addView(memBar, new LinearLayout.LayoutParams(V.dp(36), V.dp(3)));
-        memRow.addView(memText, lp(V.dp(74), U.WRAP, 7, 0, 0, 0));
-        memRow.setContentDescription("Memory");
-        memRow.setOnFocusChangeListener((v, has) -> {
-            V.stylePill(memRow, has, 15, null);
-            memBar.setBackground(V.shape(has ? 0x33000000 : 0x33FFFFFF, 2, 0));
+        // Right: 5 compact round glass icon buttons: Trash (Free memory), Shield (NextDNS), Moon (Night filter), Wi-Fi, Settings
+        LinearLayout right = U.row(this);
+        right.setClipChildren(false);
+
+        memIcon = new Icon(this, Icon.TRASH);
+        memBtn = V.iconButton(this, memIcon, "Free memory");
+        memBtn.setOnFocusChangeListener((v, has) -> {
+            styleMemButton(has);
+            memBtn.animate().scaleX(has ? 1.1f : 1f).scaleY(has ? 1.1f : 1f).setDuration(150).start();
             U.MAIN.removeCallbacks(openMem);
             if (has) U.MAIN.postDelayed(openMem, 200); else hideMem();
         });
-        memRow.setOnClickListener(v -> freeUpMemory());
+        memBtn.setOnClickListener(v -> freeUpMemory());
+        styleMemButton(false);
 
-        // Right: privacy pill + HDMI, Wi-Fi, projector settings
-        LinearLayout right = U.row(this);
-        right.setClipChildren(false);
-        LinearLayout priv = V.pill(this, 30, 12, 14);
         privacyIcon = new Icon(this, Icon.SHIELD);
-        priv.addView(privacyIcon, new LinearLayout.LayoutParams(V.dp(13), V.dp(13)));
-        privacyText = V.text(this, "", 10, 500, V.TEXT);
-        priv.addView(privacyText, lp(U.WRAP, U.WRAP, 8, 0, 0, 0));
-        priv.setOnClickListener(v -> Toast.makeText(this, privacyMessage(), Toast.LENGTH_LONG).show());
-        priv.setOnFocusChangeListener((v, has) -> {
-            V.stylePill(priv, has, 15, null);
+        privBtn = V.iconButton(this, privacyIcon, "Privacy & DNS");
+        privBtn.setOnFocusChangeListener((v, has) -> {
+            privBtn.setBackground(has ? V.focusedFill(15) : V.frosted(privBtn, 15));
+            privacyIcon.setColor(has ? V.onThemeColor() : V.TEXT);
+            privBtn.animate().scaleX(has ? 1.1f : 1f).scaleY(has ? 1.1f : 1f).setDuration(150).start();
             U.MAIN.removeCallbacks(openPanel);
             if (has) U.MAIN.postDelayed(openPanel, 200); else hidePanel();
         });
-        V.tint(priv, V.TEXT);
-        right.addView(memRow, lp(U.WRAP, V.dp(30), 0, 0, 9, 0));
-        right.addView(priv);
-        right.addView(roundButton(Icon.HDMI, "HDMI", v -> openHdmi()), lp(V.dp(30), V.dp(30), 9, 0, 0, 0));
+        privBtn.setOnClickListener(v -> Toast.makeText(this, privacyMessage(), Toast.LENGTH_LONG).show());
+
+        right.addView(memBtn, new LinearLayout.LayoutParams(V.dp(30), V.dp(30)));
+        right.addView(privBtn, lp(V.dp(30), V.dp(30), 9, 0, 0, 0));
+        nightIcon = new Icon(this, Icon.MOON);
+        nightBtn = V.iconButton(this, nightIcon, "Night filter");
+        nightBtn.setOnFocusChangeListener((v, has) -> {
+            styleNightButton(has);
+            nightBtn.animate().scaleX(has ? 1.1f : 1f).scaleY(has ? 1.1f : 1f).setDuration(150).start();
+        });
+        nightBtn.setOnClickListener(v -> NightFilter.showDialog(this, this::updateNightButton));
+        styleNightButton(false);
+        right.addView(nightBtn, lp(V.dp(30), V.dp(30), 9, 0, 0, 0));
         wifiIcon = new Icon(this, Icon.WIFI);
         View wifi = V.iconButton(this, wifiIcon, "Wi-Fi");
         wifi.setOnClickListener(v -> openSetting(Settings.ACTION_WIFI_SETTINGS));
         right.addView(wifi, lp(V.dp(30), V.dp(30), 9, 0, 0, 0));
         right.addView(roundButton(Icon.GEAR, "Projector settings", v -> openProjectorSettings()), lp(V.dp(30), V.dp(30), 9, 0, 0, 0));
         bar.addView(right, U.flp(U.WRAP, U.WRAP, Gravity.END | Gravity.CENTER_VERTICAL));
+
+        bar.getViewTreeObserver().addOnGlobalFocusChangeListener((oldF, newF) -> {
+            if (topBar == null) return;
+            boolean inBar = isDescendant(topBar, newF);
+            boolean wasInBar = isDescendant(topBar, oldF);
+            if (inBar) {
+                U.MAIN.removeCallbacks(autoHideTopBar);
+                if (topBarAutoHidden || topBar.getAlpha() < 0.99f) {
+                    topBarAutoHidden = false;
+                    topBar.animate().cancel();
+                    topBar.animate().alpha(1f).translationY(0f).setDuration(180)
+                            .setInterpolator(new DecelerateInterpolator()).start();
+                }
+            } else if (wasInBar && autoHideTopBarOn()) {
+                U.MAIN.removeCallbacks(autoHideTopBar);
+                U.MAIN.postDelayed(autoHideTopBar, 3000);
+            }
+        });
+    }
+
+    private boolean isDescendant(View parent, View child) {
+        if (parent == null || child == null) return false;
+        View cur = child;
+        while (cur != null) {
+            if (cur == parent) return true;
+            cur = cur.getParent() instanceof View ? (View) cur.getParent() : null;
+        }
+        return false;
+    }
+
+    private void styleMemButton(boolean focused) {
+        if (memBtn == null || memIcon == null) return;
+        if (focused) {
+            memBtn.setBackground(V.focusedFill(15));
+            memIcon.setColor(V.onThemeColor());
+        } else {
+            memBtn.setBackground(V.frosted(memBtn, 15));
+            memIcon.setColor(memHigh ? 0xFFFF6B5C : V.TEXT);
+        }
+    }
+
+    private void updateNightButton() {
+        if (nightBtn != null) styleNightButton(nightBtn.hasFocus());
+    }
+
+    private void styleNightButton(boolean focused) {
+        if (nightBtn == null || nightIcon == null) return;
+        boolean on = NightFilter.isActive(this);
+        if (focused) {
+            nightBtn.setBackground(V.focusedFill(15));
+            nightIcon.setColor(V.onThemeColor());
+        } else {
+            nightBtn.setBackground(V.frosted(nightBtn, 15));
+            nightIcon.setColor(on ? 0xFFFFC168 : V.TEXT);
+        }
     }
 
     // ------------------------------------------------------------------ privacy panel (NextDNS)
@@ -692,18 +1061,14 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     }
 
     private void updateMemory() {
-        if (memText == null) return;
+        if (memBtn == null) return;
         try {
             android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
             android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
             am.getMemoryInfo(mi);
             float used = 1f - mi.availMem / (float) mi.totalMem;
-            memFill.setScaleX(Math.max(0.02f, Math.min(1f, used)));
-            memFill.setBackground(V.shape(used > 0.85f ? 0xFFFF6B5C : V.accent(), 2, 0));
-            String free = mi.availMem >= 1L << 30
-                    ? String.format(java.util.Locale.US, "%.1f GB", mi.availMem / (float) (1L << 30))
-                    : (mi.availMem >> 20) + " MB";
-            memText.setText(free + " free");
+            memHigh = used > 0.85f;
+            styleMemButton(memBtn.hasFocus());
         } catch (Throwable ignored) {}
     }
 
@@ -729,8 +1094,8 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         hero.addView(heroLabel);
         heroLogo = V.image(this, ImageView.ScaleType.FIT_START);
         heroLogo.setAdjustViewBounds(true);
-        heroLogo.setMaxHeight(V.dp(96));
-        heroLogo.setMaxWidth(V.dp(420));
+        heroLogo.setMaxHeight(V.dp(118));
+        heroLogo.setMaxWidth(V.dp(480));
         heroLogo.setVisibility(View.GONE);
         hero.addView(heroLogo, lp(U.WRAP, U.WRAP, 0, 8, 0, 0));
         heroTitle = V.text(this, "", 44, 800, V.TEXT);
@@ -755,7 +1120,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         heroRemaining = V.text(this, "", 11, 400, U.alpha(V.TEXT, 0.8f));
         heroProgRow.addView(heroRemaining, lp(U.WRAP, U.WRAP, 9, 0, 0, 0));
         hero.addView(heroProgRow, lp(U.WRAP, U.WRAP, 0, 10, 0, 0));
-        col.addView(hero, new LinearLayout.LayoutParams(U.MATCH, V.dp(150)));
+        col.addView(hero, new LinearLayout.LayoutParams(U.MATCH, V.dp(174)));
         hero.setGravity(Gravity.BOTTOM);
     }
 
@@ -770,15 +1135,54 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         U.MAIN.postDelayed(pendingHero, heroKey == null && "greet".equals(key) ? 0 : 140);
     }
 
+    private void setContinueHeroVisible(boolean show) {
+        if (cwHeroVisible == show) return;
+        cwHeroVisible = show;
+        if (!show) {
+            if (pendingHero != null) U.MAIN.removeCallbacks(pendingHero);
+            heroToken++;
+            heroKey = null;
+            if (hero != null) {
+                hero.animate().cancel();
+                hero.animate().alpha(0f).setDuration(160).withLayer().start();
+            }
+            // Keep wall/shade underneath so Page 2's 100%-blurred background crossfades seamlessly over Page 1
+        } else {
+            if (wall != null) {
+                wall.animate().cancel();
+                wall.animate().alpha(1f).setDuration(260).start();
+            }
+            if (shade != null) {
+                shade.animate().cancel();
+                shade.animate().alpha(1f).setDuration(260).start();
+            }
+            if (hero != null) {
+                hero.animate().cancel();
+                hero.animate().alpha(ambient ? 0f : 1f).setDuration(220).withLayer().start();
+            }
+        }
+    }
+
+    /** Smoothly crossfades to the requested full-viewport page (fade-in / fade-out). */
+    private void snapToPage(View page) {
+        if (pages == null) return;
+        int idx = 0;
+        if (page == null || page == cwPage) idx = 0;
+        else if (page == page2 || page == page2Wrap) idx = 1;
+        if (idx != activePage) showPage(idx, true, null);
+    }
+
     private void setHeroNow(Object key, String label, String title, String logoUrl, String line,
                             float progress, String remaining, String art) {
+        if (!cwHeroVisible) return;
         if (key != null && key.equals(heroKey)) return;
         heroKey = key;
         final int token = ++heroToken;
         hero.animate().cancel();
         hero.animate().alpha(0f).setDuration(140).withLayer().withEndAction(() -> {
-            if (token != heroToken) return;
-            heroLabel.setText(label);
+            if (token != heroToken || !cwHeroVisible) return;
+            heroLabel.setText(label == null ? "" : label);
+            U.gone(heroLabel, TextUtils.isEmpty(label));
             heroLabel.setTextColor(V.accent());
             heroTitle.setText(title);
             heroTitle.setVisibility(View.VISIBLE);
@@ -792,11 +1196,11 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             ((View) heroProgFill.getParent()).setVisibility(progress > 0 ? View.VISIBLE : View.GONE);
             heroRemaining.setText(remaining == null ? "" : remaining);
             hero.setTranslationY(V.dpf(12));
-            hero.animate().alpha(ambient ? 0f : 1f).translationY(0).setStartDelay(60).setDuration(420)
+            hero.animate().alpha(ambient || !cwHeroVisible ? 0f : 1f).translationY(0).setStartDelay(60).setDuration(420)
                     .setInterpolator(new DecelerateInterpolator(1.6f)).withLayer().start();
             if (!TextUtils.isEmpty(logoUrl)) {
-                Img.load(this, logoUrl, V.dp(420), bm -> {
-                    if (token != heroToken || bm == null) return;
+                Img.load(this, logoUrl, V.dp(480), bm -> {
+                    if (token != heroToken || !cwHeroVisible || bm == null) return;
                     heroLogo.setImageBitmap(bm);
                     heroLogo.setVisibility(View.VISIBLE);
                     heroTitle.setVisibility(View.GONE);
@@ -804,24 +1208,34 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             }
         }).start();
         if (!TextUtils.isEmpty(art)) {
-            // Full-screen fades are the heaviest thing this GPU draws, so the backdrop only changes once
-            // focus has rested; flicking along a row moves just the text. The colour glow follows after
-            // the backdrop has finished fading, never at the same time.
             final boolean first = wall == null || !wall.hasImage();
             U.MAIN.postDelayed(() -> {
-                if (token != heroToken) return;
+                if (token != heroToken || !cwHeroVisible) return;
                 Img.load(this, art, WALL_W, bm -> {
-                    if (token != heroToken || bm == null) return;
+                    if (token != heroToken || !cwHeroVisible || bm == null) return;
                     if (wall != null) {
                         wall.show(bm);
-                        if (root.getBackground() != null) root.setBackground(null); // the picture covers the screen now
+                        wall.animate().cancel();
+                        wall.animate().alpha(1f).setDuration(260).start();
                     }
-                    if (artMode() && prefs.getBoolean("art_colours", true)) {
-                        U.IO.execute(() -> {
-                            final Integer c = ArtColor.extract(bm);
-                            U.MAIN.postDelayed(() -> { if (token == heroToken) setAccent(c); }, 750);
+                    currentHeroBm = bm;
+                    lastPage1Bm = bm;
+                    Glass.setBackdrop(bm);
+                    if (shade != null) {
+                        shade.animate().cancel();
+                        shade.animate().alpha(1f).setDuration(260).start();
+                    }
+                    U.IO.execute(() -> {
+                        final Integer c = (artMode() && prefs.getBoolean("art_colours", true)) ? ArtColor.extract(bm) : null;
+                        final Integer glow = c == null ? null : ArtColor.asGlow(c);
+                        U.MAIN.post(() -> {
+                            lastPage1Glow = glow;
+                            refreshPage2Bg();
+                            if (token != heroToken || !cwHeroVisible) return;
+                            if (shade != null) shade.setBlurred(bm, V.BG, glow, heroBlackTint());
+                            if (c != null) setAccent(c);
                         });
-                    }
+                    });
                 });
             }, first ? 0 : 420);
         }
@@ -829,7 +1243,12 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
 
     private void setAccent(Integer raw) {
         V.artAccent = raw == null ? null : ArtColor.asAccent(raw);
-        shade.set(V.BG, raw == null ? null : ArtColor.asGlow(raw));
+        Integer glow = raw == null ? null : ArtColor.asGlow(raw);
+        if (currentHeroBm != null && cwHeroVisible) {
+            shade.setBlurred(currentHeroBm, V.BG, glow, heroBlackTint());
+        } else {
+            shade.set(V.BG, glow);
+        }
         heroLabel.setTextColor(V.accent());
         heroProgFill.setBackground(V.shape(V.accent(), 2, 0));
         Ui.accent = V.accent();
@@ -863,9 +1282,10 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         hs.setHorizontalScrollBarEnabled(false);
         hs.setHorizontalFadingEdgeEnabled(false);
         hs.setFocusable(false);
+        hs.setClipChildren(false);
         hs.setClipToPadding(false);
         LinearLayout r = U.row(this);
-        r.setPadding(V.dp(EDGE), V.dp(6), V.dp(EDGE), V.dp(8));
+        r.setPadding(V.dp(EDGE), V.dp(12), V.dp(EDGE), V.dp(14));
         r.setClipChildren(false);
         r.setTag(spacing);
         hs.addView(r, new FrameLayout.LayoutParams(U.WRAP, U.WRAP));
@@ -899,8 +1319,17 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
 
     private void buildApps(LinearLayout col) {
         LinearLayout block = U.col(this);
+        header(block, "Apps");
         appsRow = row(block, 10);
         col.addView(block, new LinearLayout.LayoutParams(U.MATCH, U.WRAP));
+    }
+
+    private void buildAiPicks(LinearLayout col) {
+        aiBlock = U.col(this);
+        aiSub = header(aiBlock, "AI Recommendations");
+        aiSub.setText("Personalized from your watching \u00b7 Movies & Series");
+        aiRow = row(aiBlock, 14);
+        col.addView(aiBlock, new LinearLayout.LayoutParams(U.MATCH, U.WRAP));
     }
 
     private void addToRow(LinearLayout r, View v) {
@@ -919,6 +1348,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         fillContinue();
         fillServices();
         fillApps();
+        fillAiPicks();
         defaultFocusId = cwRow.getChildCount() > 0 ? cwRow.getChildAt(0).getId()
                 : svcRow.getChildCount() > 0 ? svcRow.getChildAt(0).getId()
                 : appsRow.getChildCount() > 0 ? appsRow.getChildAt(0).getId() : View.NO_ID;
@@ -931,11 +1361,13 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     private void focusDefault() {
         if (defaultFocusId == View.NO_ID) return;
         final View v = findViewById(defaultFocusId);
-        if (v != null) v.post(() -> {
-            v.requestFocus();
-            ViewGroup p = (ViewGroup) v.getParent();
-            if (p != null && p.getParent() instanceof HorizontalScrollView) ((HorizontalScrollView) p.getParent()).smoothScrollTo(0, 0);
-        });
+        if (v != null) {
+            showPage(homePage(), activePage != homePage(), v);
+            v.post(() -> {
+                ViewGroup p = (ViewGroup) v.getParent();
+                if (p != null && p.getParent() instanceof HorizontalScrollView) ((HorizontalScrollView) p.getParent()).smoothScrollTo(0, 0);
+            });
+        }
     }
 
     // --- continue watching (from Nuvio's own Continue Watching list)
@@ -945,6 +1377,10 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         cwItems.clear();
         if (nuvio != null) for (Nuvio.Item it : nuvio.continueWatching) { if (cwItems.size() < 12) cwItems.add(it); }
         cwBlock.setVisibility(cwItems.isEmpty() ? View.GONE : View.VISIBLE);
+        if (heroHost != null) heroHost.setVisibility(cwItems.isEmpty() ? View.GONE : View.VISIBLE);
+        if (cwItems.isEmpty() && activePage == 0) {
+            showPage(1, false, firstChild(svcRow));
+        }
         int queued = 0;
         for (int i = 0; i < cwItems.size(); i++) {
             final Nuvio.Item it = cwItems.get(i);
@@ -952,6 +1388,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             long left = it.durationMs > 0 ? Math.max(0, it.durationMs - it.positionMs) : 0;
             queued += left / 60000;
             LinearLayout p = V.pill(this, 54, 6, 17);
+            p.setBackground(V.frosted(p, 27, 0.35f));
             FrameLayout thumb = new FrameLayout(this);
             thumb.setBackground(V.shape(0x1AFFFFFF, 21, 0));
             V.round(thumb, -1);
@@ -988,7 +1425,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             p.addView(tx, lp(U.WRAP, U.WRAP, 10, 0, 0, 0));
             final float r = 27;
             p.setOnFocusChangeListener((v, has) -> {
-                V.stylePill(p, has, r, null);
+                V.stylePill(p, has, r, 0.35f, null);
                 if (has) {
                     cwCount.setText(cwItems.size() > 1 ? (idx + 1) + " of " + cwItems.size() : "");
                     showItem(it, "Continue");
@@ -999,6 +1436,82 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         }
         int hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
         cwTonight.setText((hour >= 17 || hour < 3) && queued >= 10 ? "·  Tonight · about " + Nuvio.duration(queued * 60000L) + " to catch up" : "");
+        wirePageFocus();
+        prefetchContinueLogos();
+    }
+
+    /** Ensure 1-press D-pad Down from Continue watching jumps smoothly to Streaming services (and Up back). */
+    private void wirePageFocus() {
+        if (cwRow == null || svcRow == null) return;
+        int firstSvc = svcRow.getChildCount() > 0 ? svcRow.getChildAt(0).getId() : View.NO_ID;
+        int firstCw = cwRow.getChildCount() > 0 ? cwRow.getChildAt(0).getId() : View.NO_ID;
+        for (int i = 0; i < cwRow.getChildCount(); i++) {
+            cwRow.getChildAt(i).setNextFocusDownId(firstSvc);
+        }
+        for (int i = 0; i < svcRow.getChildCount(); i++) {
+            svcRow.getChildAt(i).setNextFocusUpId(firstCw);
+        }
+    }
+
+    /** Smoothly upgrades the active Home hero background & logo once BetterPosters resolves HD artwork. */
+    private void applyBetterPosterArt(final Object k, final String artUrl, final String logoUrl) {
+        if (!cwHeroVisible || k == null || !k.equals(heroKey)) return;
+        final int token = heroToken;
+        if (!TextUtils.isEmpty(logoUrl)) {
+            Img.load(this, logoUrl, V.dp(480), bm -> {
+                if (token != heroToken || !cwHeroVisible || !k.equals(heroKey) || bm == null) return;
+                heroLogo.setImageBitmap(bm);
+                heroLogo.setVisibility(View.VISIBLE);
+                heroTitle.setVisibility(View.GONE);
+            });
+        }
+        if (!TextUtils.isEmpty(artUrl)) {
+            Img.load(this, artUrl, WALL_W, bm -> {
+                if (token != heroToken || !cwHeroVisible || !k.equals(heroKey) || bm == null) return;
+                if (wall != null) {
+                    wall.show(bm);
+                    wall.animate().cancel();
+                    wall.animate().alpha(1f).setDuration(260).start();
+                }
+                currentHeroBm = bm;
+                lastPage1Bm = bm;
+                Glass.setBackdrop(bm);
+                U.IO.execute(() -> {
+                    final Integer c = (artMode() && prefs.getBoolean("art_colours", true)) ? ArtColor.extract(bm) : null;
+                    final Integer glow = c == null ? null : ArtColor.asGlow(c);
+                    U.MAIN.post(() -> {
+                        lastPage1Glow = glow;
+                        refreshPage2Bg();
+                        if (token != heroToken || !cwHeroVisible) return;
+                        if (shade != null) shade.setBlurred(bm, V.BG, glow, heroBlackTint());
+                        if (c != null) setAccent(c);
+                    });
+                });
+            });
+        }
+    }
+
+    /** Enriches Continue Watching items via StrayBer/nuvio-better-posters-addon (HD backgrounds + PNG logos). */
+    private void prefetchContinueLogos() {
+        if (cwItems.isEmpty()) return;
+        final List<Nuvio.Item> batch = new ArrayList<>();
+        for (int i = 0; i < Math.min(8, cwItems.size()); i++) batch.add(cwItems.get(i));
+        final Context app = getApplicationContext();
+        U.IO.execute(() -> {
+            for (final Nuvio.Item it : batch) {
+                boolean updated = BetterPosters.enrichItemSync(it);
+                if (TextUtils.isEmpty(it.logo) && !TextUtils.isEmpty(Streaming.tmdbKey(app))) {
+                    String l = Streaming.tmdbLogo(app, it);
+                    if (!TextUtils.isEmpty(l)) { it.logo = l; updated = true; }
+                }
+                if (updated) {
+                    final Object k = it.key();
+                    final String artUrl = Img.sized(it.art(), "w1280");
+                    final String logoUrl = it.logo;
+                    U.MAIN.post(() -> applyBetterPosterArt(k, artUrl, logoUrl));
+                }
+            }
+        });
     }
 
     private String remainingLine(Nuvio.Item it) {
@@ -1008,28 +1521,27 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     }
 
     private void showItem(Nuvio.Item it, String label) {
-        String line = !TextUtils.isEmpty(it.episode) ? it.episode : it.meta();
+        setContinueHeroVisible(true);
         String remaining = null;
         if (it.durationMs > 0) {
             long left = Math.max(0, it.durationMs - it.positionMs);
-            Calendar c = Calendar.getInstance();
-            c.add(Calendar.MILLISECOND, (int) left);
-            remaining = Nuvio.duration(left) + " left · done by " + DateFormat.getTimeFormat(this).format(c.getTime());
+            remaining = Nuvio.duration(left) + " left";
         }
         String logo = it.logo;
-        setHero(it.key(), label, it.title, logo, line, it.progress(), remaining, Img.sized(it.art(), "w1280"));
-        if (TextUtils.isEmpty(logo) && it.tmdbId > 0) {
-            final Object k = heroKey;
-            U.IO.execute(() -> {
+        final Object k = it.key();
+        setHero(k, "", it.title, logo, null, it.progress(), remaining, Img.sized(it.art(), "w1280"));
+        U.IO.execute(() -> {
+            boolean updated = BetterPosters.enrichItemSync(it);
+            if (TextUtils.isEmpty(it.logo) && !TextUtils.isEmpty(Streaming.tmdbKey(getApplicationContext()))) {
                 String l = Streaming.tmdbLogo(getApplicationContext(), it);
-                if (l != null) U.MAIN.post(() -> {
-                    it.logo = l;
-                    if (k.equals(heroKey)) Img.load(this, l, V.dp(420), bm -> {
-                        if (bm != null && k.equals(heroKey)) { heroLogo.setImageBitmap(bm); heroLogo.setVisibility(View.VISIBLE); heroTitle.setVisibility(View.GONE); }
-                    });
-                });
-            });
-        }
+                if (!TextUtils.isEmpty(l)) { it.logo = l; updated = true; }
+            }
+            if (updated) {
+                final String artUrl = Img.sized(it.art(), "w1280");
+                final String logoUrl = it.logo;
+                U.MAIN.post(() -> applyBetterPosterArt(k, artUrl, logoUrl));
+            }
+        });
     }
 
     // --- streaming services (Nuvio Personalized folders)
@@ -1039,54 +1551,43 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         int th = V.dp(63), tw = V.dp(112);
         addLiveTile(tw, th);
         for (final Streaming.Service sv : Streaming.ALL) {
-            final FrameLayout t = new FrameLayout(this);
-            t.setFocusable(true);
-            t.setFocusableInTouchMode(true);
+            final V.GlowCard t = new V.GlowCard(this, 12);
             t.setLayoutParams(new LinearLayout.LayoutParams(tw, th));
-            V.round(t, 12);
-            t.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+            t.setCardBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
                     new int[] {U.mix(sv.color, 0xFF000000, 0.55f), 0xFF08090C}));
             final TextView name = V.text(this, sv.name, 12, 800, V.TEXT);
             name.setGravity(Gravity.CENTER);
             name.setMaxLines(2);
-            t.addView(name, U.flp(U.MATCH, U.WRAP, Gravity.CENTER, 4, 0, 4, 0));
+            t.body.addView(name, U.flp(U.MATCH, U.WRAP, Gravity.CENTER, 4, 0, 4, 0));
             final ImageView cover = V.image(this, ImageView.ScaleType.CENTER_CROP);
-            t.addView(cover, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
+            t.body.addView(cover, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
             Img.load(this, sv.cover, tw, b -> { if (b != null) { cover.setImageBitmap(b); name.setVisibility(View.GONE); } });
             final ImageView gif = V.image(this, ImageView.ScaleType.CENTER_CROP);
             gif.setAlpha(0f);
-            t.addView(gif, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
-            final View ring = new View(this);
-            GradientDrawable rg = V.shape(0, 11, 0);
-            rg.setStroke(V.dp(2), V.TEXT);
-            ring.setBackground(new android.graphics.drawable.InsetDrawable(rg, V.dp(1)));
-            ring.setAlpha(0f);
-            t.addView(ring, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
+            t.body.addView(gif, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
             t.setContentDescription(sv.name);
             t.setOnFocusChangeListener((v, has) -> {
                 t.animate().scaleX(has ? 1.08f : 1f).scaleY(has ? 1.08f : 1f)
                         .setDuration(170).setInterpolator(new DecelerateInterpolator()).start();
-                ring.animate().alpha(has ? 1f : 0f).setDuration(150).start();
+                t.setGlowFocused(has);
                 if (has) {
-                    playGif(t, gif, Streaming.gif(sv.key), tw, th);
-                    setHero("svc:" + sv.key, "Streaming on Nuvio", sv.name, sv.logo,
-                            "Top 10 movies · Popular series · New releases", 0, null, sv.hero);
-                } else if (gifHost == t) {
+                    setContinueHeroVisible(false);
+                    snapToPage(page2);
+                    playGif(t.body, gif, Streaming.gif(sv.key), tw, th);
+                } else if (gifHost == t.body) {
                     stopGif();
                 }
             });
             t.setOnClickListener(v -> openService(sv.key));
             addToRow(svcRow, t);
         }
+        wirePageFocus();
     }
 
     private void addLiveTile(int tw, int th) {
-        final FrameLayout t = new FrameLayout(this);
-        t.setFocusable(true);
-        t.setFocusableInTouchMode(true);
+        final V.GlowCard t = new V.GlowCard(this, 12);
         t.setLayoutParams(new LinearLayout.LayoutParams(tw, th));
-        V.round(t, 12);
-        t.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[] {0xFF7A1420, 0xFF1A0A0E}));
+        t.setCardBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[] {0xFF7A1420, 0xFF1A0A0E}));
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
@@ -1099,22 +1600,16 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(-2, -2);
         np.topMargin = V.dp(2);
         col.addView(name, np);
-        t.addView(col, new FrameLayout.LayoutParams(tw, th, Gravity.CENTER));
-        final View ring = new View(this);
-        GradientDrawable rg = V.shape(0, 11, 0);
-        rg.setStroke(V.dp(2), V.TEXT);
-        ring.setBackground(new android.graphics.drawable.InsetDrawable(rg, V.dp(1)));
-        ring.setAlpha(0f);
-        t.addView(ring, new FrameLayout.LayoutParams(-1, -1));
+        t.body.addView(col, new FrameLayout.LayoutParams(tw, th, Gravity.CENTER));
         t.setContentDescription("Live TV guide");
         t.setOnFocusChangeListener((v, has) -> {
             t.animate().scaleX(has ? 1.08f : 1f).scaleY(has ? 1.08f : 1f)
                     .setDuration(170).setInterpolator(new DecelerateInterpolator()).start();
-            ring.animate().alpha(has ? 1f : 0f).setDuration(150).start();
+            t.setGlowFocused(has);
             if (has) {
                 stopGif();
-                setHero("svc:live", "Live TV", "TV Guide", null,
-                        "Channels with a full TV guide · watch here or in Nuvio", 0, null, null);
+                setContinueHeroVisible(false);
+                snapToPage(page2);
             }
         });
         t.setOnClickListener(v -> startActivity(new Intent(this, GuideActivity.class)));
@@ -1161,6 +1656,10 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             p.addView(ic, new LinearLayout.LayoutParams(V.dp(30), V.dp(30)));
             p.addView(V.text(this, a.label, 11.5f, 600, V.TEXT), lp(U.WRAP, U.WRAP, 10, 0, 0, 0));
             p.setContentDescription(a.label);
+            p.setOnFocusChangeListener((v, has) -> {
+                V.stylePill(p, has, 21, null);
+                if (has) { stopGif(); setContinueHeroVisible(false); snapToPage(page2); }
+            });
             p.setOnClickListener(v -> Apps.launch(this, a));
             p.setOnLongClickListener(v -> { appMenu(a); return true; });
             addToRow(appsRow, p);
@@ -1173,6 +1672,10 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         all.addView(dot, new LinearLayout.LayoutParams(V.dp(30), V.dp(30)));
         all.addView(V.text(this, "All apps", 11.5f, 600, V.TEXT), lp(U.WRAP, U.WRAP, 10, 0, 0, 0));
         V.tint(all, V.TEXT);
+        all.setOnFocusChangeListener((v, has) -> {
+            V.stylePill(all, has, 21, null);
+            if (has) { stopGif(); setContinueHeroVisible(false); snapToPage(page2); }
+        });
         all.setOnClickListener(v -> startActivity(new Intent(this, AllAppsActivity.class)));
         addToRow(appsRow, all);
     }
@@ -1197,10 +1700,137 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
                 .setTitle(a.label)
                 .setItems(items, (d, which) -> {
                     if (which == 0) prefs.edit().putBoolean("pin_" + a.pkg, !pinnedNow).apply();
-                    else if (which == 1) prefs.edit().putBoolean("hide_" + a.pkg, true).apply();
+                    else if (which == 1) prefs.edit().putBoolean("hide_" + a.pkg, true).putBoolean("pin_" + a.pkg, false).apply();
                     else Apps.start(this, new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + a.pkg)));
                 })
                 .show();
+    }
+
+    // --- AI recommendations (personalized from Continue Watching + TMDB, opens in Nuvio)
+
+    private void fillAiPicks() {
+        if (aiRow == null) return;
+        aiRow.removeAllViews();
+        List<AiPicks.Pick> list = !aiData.isEmpty() ? aiData : AiPicks.cached();
+        if (list == null || list.isEmpty()) {
+            aiSub.setText(TextUtils.isEmpty(Streaming.tmdbKey(this))
+                    ? "Add a TMDB key in Settings to unlock AI picks"
+                    : "Curating movies & series from your watch history\u2026");
+            return;
+        }
+        aiSub.setText(cwItems.isEmpty()
+                ? "Trending movies & series \u00b7 opens in Nuvio"
+                : "Tailored from your watching \u00b7 Movies & Series");
+
+        // Larger 16:9 widescreen cards sized so exactly 3 cards fit cleanly across the viewport
+        int cw = Math.round((U.W - V.dp(EDGE * 2) - V.dp(14) * 2) / 3f);
+        int ch = Math.round(cw * 9f / 16f);
+        for (final AiPicks.Pick p : list) {
+            final Nuvio.Item it = p.item;
+            final V.GlowCard card = new V.GlowCard(this, 14);
+            card.setLayoutParams(new LinearLayout.LayoutParams(cw, ch));
+            card.setCardBackgroundColor(0xFF151822);
+
+            final ImageView iv = V.image(this, ImageView.ScaleType.CENTER_CROP);
+            card.body.addView(iv, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
+            Img.load(this, Img.sized(it.cardArt(), "w780"), cw, b -> { if (b != null) iv.setImageBitmap(b); });
+
+            // Bottom dark scrim for legible text
+            View scrimV = Ui.gradient(this, GradientDrawable.Orientation.TOP_BOTTOM, 0x00000000, 0xEC08090D);
+            card.body.addView(scrimV, U.flp(U.MATCH, V.dp(106), Gravity.BOTTOM));
+
+            // Top-left frosted type/rating chip
+            String chipTxt = ("series".equals(it.type) ? "SERIES" : "MOVIE")
+                    + (!TextUtils.isEmpty(it.rating) ? "  " + it.rating : "");
+            TextView chip = V.caps(this, chipTxt, 8.5f, V.TEXT);
+            chip.setSingleLine(true);
+            chip.setPadding(V.dp(8), V.dp(3), V.dp(8), V.dp(3));
+            chip.setBackground(V.frosted(chip, 8));
+            FrameLayout.LayoutParams clp = U.flp(U.WRAP, U.WRAP, Gravity.TOP | Gravity.START);
+            clp.setMargins(V.dp(12), V.dp(11), 0, 0);
+            card.body.addView(chip, clp);
+
+            // Bottom title + genre/year + personalized reason
+            LinearLayout tx = U.col(this);
+            tx.setPadding(V.dp(14), 0, V.dp(14), V.dp(12));
+            TextView titleTv = V.text(this, it.title, 15, 800, V.TEXT);
+            V.ellipsize(titleTv);
+            tx.addView(titleTv);
+            String sub = !TextUtils.isEmpty(it.year) && !TextUtils.isEmpty(it.genre)
+                    ? it.year + " \u00b7 " + it.genre
+                    : (!TextUtils.isEmpty(it.genre) ? it.genre : (it.year == null ? "" : it.year));
+            TextView subTv = V.dim(V.text(this, sub, 10.5f, 500, V.TEXT), 0.8f);
+            V.ellipsize(subTv);
+            tx.addView(subTv, lp(U.MATCH, U.WRAP, 0, 2, 0, 0));
+            if (!TextUtils.isEmpty(p.reason)) {
+                TextView rTv = V.text(this, p.reason, 9.5f, 600, V.accent());
+                V.ellipsize(rTv);
+                tx.addView(rTv, lp(U.MATCH, U.WRAP, 0, 3, 0, 0));
+            }
+            card.body.addView(tx, U.flp(U.MATCH, U.WRAP, Gravity.BOTTOM));
+
+            card.setContentDescription(it.title);
+            card.setOnFocusChangeListener((v, has) -> {
+                card.animate().scaleX(has ? 1.045f : 1f).scaleY(has ? 1.045f : 1f)
+                        .setDuration(160).setInterpolator(new DecelerateInterpolator()).start();
+                card.setGlowFocused(has);
+                if (has) {
+                    stopGif();
+                    setContinueHeroVisible(false);
+                    snapToPage(page2);
+                    if (aiSub != null) aiSub.setText(p.reason + " \u00b7 opens in Nuvio");
+                }
+            });
+            card.setOnClickListener(v -> Streaming.open(this, it));
+            card.setOnLongClickListener(v -> {
+                boolean added = WatchlistStore.toggleLocal(this, it);
+                Toast.makeText(this, (added ? "Saved to " : "Removed from ") + "My Watchlist: " + it.title, Toast.LENGTH_SHORT).show();
+                return true;
+            });
+            addToRow(aiRow, card);
+        }
+    }
+
+    private void showAiPick(AiPicks.Pick p) {
+        Nuvio.Item it = p.item;
+        String meta = it.meta();
+        String line = !TextUtils.isEmpty(meta) && !TextUtils.isEmpty(it.desc)
+                ? meta + "  \u00b7  " + it.desc
+                : (!TextUtils.isEmpty(meta) ? meta : it.desc);
+        final Object k = "ai:" + it.type + ":" + it.tmdbId;
+        setHero(k, "AI Pick  \u00b7  " + p.reason, it.title, it.logo,
+                line, 0, null, Img.sized(it.art(), "w1280"));
+        if (TextUtils.isEmpty(it.logo) && it.tmdbId > 0) {
+            U.IO.execute(() -> {
+                String l = Streaming.tmdbLogo(getApplicationContext(), it);
+                if (l != null) U.MAIN.post(() -> {
+                    it.logo = l;
+                    if (k.equals(heroKey)) Img.load(this, l, V.dp(420), bm -> {
+                        if (bm != null && k.equals(heroKey)) {
+                            heroLogo.setImageBitmap(bm);
+                            heroLogo.setVisibility(View.VISIBLE);
+                            heroTitle.setVisibility(View.GONE);
+                        }
+                    });
+                });
+            });
+        }
+    }
+
+    private View focusRing() {
+        View ring = new View(this);
+        GradientDrawable rg = V.shape(0, 12, 0);
+        rg.setStroke(V.dp(2), V.TEXT);
+        ring.setBackground(new android.graphics.drawable.InsetDrawable(rg, V.dp(1)));
+        ring.setAlpha(0f);
+        return ring;
+    }
+
+    private void loadAiPicks() {
+        AiPicks.load(this, cwItems, picks -> {
+            aiData = picks != null ? picks : new ArrayList<>();
+            fillAiPicks();
+        });
     }
 
     // ================================================================== data
@@ -1222,9 +1852,13 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
                 View f = getCurrentFocus();
                 boolean onCw = f != null && f.getParent() == cwRow;
                 fillContinue();
+                loadAiPicks();
                 defaultFocusId = cwRow.getChildCount() > 0 ? cwRow.getChildAt(0).getId()
                         : svcRow.getChildCount() > 0 ? svcRow.getChildAt(0).getId() : defaultFocusId;
-                if (onCw || getCurrentFocus() == null) focusDefault();
+                if (onCw || getCurrentFocus() == null || (!cwFocusedOnce && cwRow.getChildCount() > 0)) {
+                    if (cwRow.getChildCount() > 0) cwFocusedOnce = true;
+                    focusDefault();
+                }
             });
         });
     }
@@ -1284,15 +1918,29 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         ui.animate().alpha(0f).setDuration(900).withLayer().start();
         shade.animate().alpha(0.35f).setDuration(900).start();
         if (player != null) player.animateLift(0f);
+        if (ambientSaver != null) {
+            ambientSaver.setVisibility(View.VISIBLE);
+            ambientSaver.setAlpha(0f);
+            ambientSaver.bringToFront();
+            ambientSaver.start();
+            ambientSaver.animate().cancel();
+            ambientSaver.animate().alpha(1f).setDuration(750).start();
+        }
     }
 
     private void exitAmbient(boolean animate) {
         ambient = false;
         int d = animate ? 420 : 0;
+        if (ambientSaver != null) {
+            ambientSaver.animate().cancel();
+            ambientSaver.stop();
+            ambientSaver.setAlpha(0f);
+            ambientSaver.setVisibility(View.GONE);
+        }
         ui.animate().cancel();
         ui.animate().alpha(1f).setDuration(d).withLayer().start();
-        hero.setAlpha(1f);
-        shade.animate().alpha(1f).setDuration(d).start();
+        hero.setAlpha(cwHeroVisible ? 1f : 0f);
+        shade.animate().alpha(cwHeroVisible ? 1f : 0f).setDuration(d).start();
         if (player != null) player.animateLift(1f);
         if (getCurrentFocus() == null) focusDefault();
     }
@@ -1315,11 +1963,9 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     }
 
     private void updatePrivacy() {
+        if (privacyIcon == null) return;
         boolean on = nextDnsOn();
         privacyIcon.setType(on ? Icon.SHIELD : Icon.SHIELD_OFF);
-        NextDnsStats.Stats st = NextDnsStats.cached();
-        String count = st != null && st.error == null ? " \u00b7 " + java.text.NumberFormat.getIntegerInstance().format(st.blocked) + " blocked" : "";
-        privacyText.setText(on ? "No ads \u00b7 No tracking" + count : "Ad blocking off");
     }
 
     private String privacyMessage() {
@@ -1382,6 +2028,27 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
 
     // ================================================================== actions
 
+    private String profileName() {
+        String n = prefs == null ? "" : prefs.getString(U.P_NAME, "");
+        return TextUtils.isEmpty(n) ? "Maneesh" : n.trim();
+    }
+
+    private void updateProfileLabel() {
+        if (profileText == null) return;
+        String name = profileName();
+        profileText.setText(name);
+        int w = (int) Math.ceil(profileText.getPaint().measureText(name)) + V.dp(6);
+        ViewGroup.LayoutParams p = profileText.getLayoutParams();
+        if (p != null) { p.width = w; profileText.setLayoutParams(p); }
+    }
+
+    private void openMusic() {
+        if (Apps.launchPackage(this, "com.music.bitchord.tv")) return;
+        if (Apps.launchPackage(this, "com.google.android.youtube.tvmusic")) return;
+        if (Apps.launchPackage(this, "com.google.android.youtube.tv")) return;
+        Toast.makeText(this, "Install BitChord TV to open Music", Toast.LENGTH_SHORT).show();
+    }
+
     private void openSetting(String action) {
         if (!Apps.start(this, new Intent(action))) Apps.start(this, new Intent(Settings.ACTION_SETTINGS));
     }
@@ -1418,6 +2085,18 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             int max = Math.max(0, getChildAt(0).getWidth() - getWidth());
             int target = Math.max(0, Math.min(max, r.left - V.dp(EDGE)));
             return target - getScrollX();
+        }
+    }
+
+    /**
+     * Full-screen vertical scroll container for the 4 snapped full-viewport pages:
+     * Page 1 (Continue watching) -> Page 2 (Streaming/Apps/AI) -> Page 3 (Real Madrid Hero) -> Page 4 (Tables & Sports Hub).
+     * Returns 0 from default focus-scroll so exact snapToPage() transitions stay silky-smooth with zero jitter.
+     */
+    final class AnchoredColumn extends ScrollView {
+        AnchoredColumn(Context c) { super(c); setSmoothScrollingEnabled(true); }
+        @Override protected int computeScrollDeltaToGetChildRectOnScreen(android.graphics.Rect r) {
+            return 0;
         }
     }
 }

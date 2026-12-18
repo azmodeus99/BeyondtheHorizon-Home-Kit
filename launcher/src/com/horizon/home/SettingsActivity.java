@@ -77,8 +77,9 @@ public class SettingsActivity extends Activity {
         list.removeAllViews();
         refreshers.clear();
 
-        TextView h = V.text(this, "horizon", 26, 800, 0xFFFFFFFF);
+        final TextView h = V.text(this, welcomeTitle(), 26, 800, 0xFFFFFFFF);
         list.addView(h);
+        refreshers.add(() -> h.setText(welcomeTitle()));
         TextView sub = U.text(this, "Ad-free by design · no tracking · your XGIMI home", 13, 0x99FFFFFF, U.REG);
         list.addView(sub, U.llp(U.WRAP, U.WRAP, 0, 8, 0, 6));
 
@@ -92,6 +93,9 @@ public class SettingsActivity extends Activity {
         choice("Screen edge margin", "edge", 64, new int[] {48, 64, 80, 96},
                 new String[] {"Small", "Medium", "Large", "Extra large"});
         action("Theme", () -> themeName(), this::nextTheme);
+        action("Pill & button style", () -> pillStyleName(), this::togglePillStyle);
+        toggle("Auto hide top bar after 3 seconds", "Hides the home header when idle; press Up to bring it back", "auto_hide_topbar", true);
+        toggle("Hero black tint", "Adds a light black veil over the home and sports backdrop blur", "hero_black_tint", false);
         toggle("Colours from artwork", "The accent glows in the colours of what's on screen", "art_colours", true);
         toggle("Weather", "Temperature next to the clock (Open-Meteo, no account)", "weather", true);
 
@@ -158,6 +162,11 @@ public class SettingsActivity extends Activity {
         action("About", () -> "Version " + version() + "  ·  ad-free home for your XGIMI", null);
     }
 
+    private String welcomeTitle() {
+        String n = prefs == null ? "" : prefs.getString(U.P_NAME, "").trim();
+        return "Welcome " + (TextUtils.isEmpty(n) ? "Maneesh" : n);
+    }
+
     private void installLiveTv() {
         if (GuideActivity.src(this).isEmpty()) {
             android.widget.Toast.makeText(this, "Set your Live TV addon link first (see the setup guide)", android.widget.Toast.LENGTH_LONG).show();
@@ -187,12 +196,13 @@ public class SettingsActivity extends Activity {
         row.setPadding(U.s(18), U.s(13), U.s(18), U.s(13));
         row.setFocusable(true);
         row.setFocusableInTouchMode(true);
-        row.setBackground(U.round(0x0DFFFFFF, 14));
+        row.setBackground(V.frosted(row, 14));
         LinearLayout texts = U.col(this);
         TextView tt = U.text(this, title, 16, 0xFFFFFFFF, U.MED);
         texts.addView(tt);
         if (!TextUtils.isEmpty(subtitle)) {
             TextView st = U.text(this, subtitle, 12, 0x99FFFFFF, U.REG);
+            st.setTag(V.R_DIM, 0.7f);
             st.setLineSpacing(U.f(2), 1f);
             texts.addView(st, U.llp(U.WRAP, U.WRAP, 0, 5, 0, 0));
         }
@@ -203,8 +213,9 @@ public class SettingsActivity extends Activity {
 
     private void focusStyle(final View row, final TextView value) {
         row.setOnFocusChangeListener((v, has) -> {
-            v.setBackground(has ? U.ring(0x24FFFFFF, accent, 2, 14) : U.round(0x0DFFFFFF, 14));
-            if (value != null) value.setTextColor(has ? 0xFFFFFFFF : 0xB3FFFFFF);
+            v.setBackground(has ? V.focusedFill(14) : V.frosted(v, 14));
+            V.tint(v, has ? V.onThemeColor() : V.TEXT);
+            if (value != null) value.setTextColor(has ? V.onThemeColor() : 0xB3FFFFFF);
         });
     }
 
@@ -247,12 +258,17 @@ public class SettingsActivity extends Activity {
         row.addView(track, U.llp(U.s(44), U.s(24), 16, 0, 0, 0));
         final Runnable refresh = () -> {
             boolean on = prefs.getBoolean(key, def);
-            sw.setBackground(U.round(on ? accent : 0x40FFFFFF, 12));
+            boolean foc = row.hasFocus();
+            int onTrack = foc ? 0xCC111318 : V.themeColor();
+            int offTrack = foc ? 0x44111318 : 0x40FFFFFF;
+            sw.setBackground(U.round(on ? onTrack : offTrack, 12));
             knob.setBackground(U.round(0xFFFFFFFF, 9));
             knob.setTranslationX(on ? U.f(20) : 0);
         };
         refreshers.add(refresh);
         focusStyle(row, null);
+        View.OnFocusChangeListener base = row.getOnFocusChangeListener();
+        row.setOnFocusChangeListener((v, has) -> { base.onFocusChange(v, has); refresh.run(); });
         row.setOnClickListener(v -> {
             prefs.edit().putBoolean(key, !prefs.getBoolean(key, def)).apply();
             refresh.run();
@@ -514,6 +530,28 @@ public class SettingsActivity extends Activity {
         int i = 0;
         for (int k = 0; k < V.THEMES.length; k++) if (V.THEMES[k][0].equals(id)) i = k;
         prefs.edit().putString("theme", V.THEMES[(i + 1) % V.THEMES.length][0]).apply();
+        V.loadTheme(this);
+        accent = V.themeAccent;
+        View f = getCurrentFocus();
+        if (f != null) {
+            f.setBackground(V.focusedFill(14));
+            V.tint(f, V.onThemeColor());
+        }
+        for (Runnable r : refreshers) r.run();
+    }
+
+    private String pillStyleName() {
+        return V.STYLE_LIQUID.equals(prefs.getString(V.P_PILL_STYLE, V.STYLE_GAUSSIAN))
+                ? "Liquid Glass" : "Gaussian blur";
+    }
+
+    private void togglePillStyle() {
+        String next = V.STYLE_LIQUID.equals(prefs.getString(V.P_PILL_STYLE, V.STYLE_GAUSSIAN))
+                ? V.STYLE_GAUSSIAN : V.STYLE_LIQUID;
+        prefs.edit().putString(V.P_PILL_STYLE, next).apply();
+        V.loadTheme(this);
+        Glass.invalidateAll();
+        for (int i = 0; i < list.getChildCount(); i++) list.getChildAt(i).invalidate();
     }
 
     private int hiddenCount() {

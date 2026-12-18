@@ -538,13 +538,18 @@ public class GuideActivity extends Activity {
     // ------------------------------------------------------------------ filters
 
     private TextView chip() {
-        final TextView t = V.text(this, "", 12, 700, V.TEXT);
-        t.setPadding(V.dp(14), V.dp(8), V.dp(14), V.dp(8));
+        final TextView t = V.text(this, "", 11, 600, V.TEXT);
+        t.setGravity(Gravity.CENTER_VERTICAL);
+        t.setMinHeight(V.dp(30));
+        t.setPadding(V.dp(12), 0, V.dp(12), 0);
         t.setFocusable(true);
-        t.setBackground(V.shape(0x1FFFFFFF, 18, 0));
+        t.setFocusableInTouchMode(true);
+        t.setBackground(V.frosted(t, 15));
         t.setOnFocusChangeListener((v, has) -> {
-            t.setBackground(V.shape(has ? V.TEXT : 0x1FFFFFFF, 18, 0));
-            t.setTextColor(has ? V.INK : V.TEXT);
+            t.setBackground(has ? V.focusedFill(15) : V.frosted(t, 15));
+            t.setTextColor(has ? V.onThemeColor() : V.TEXT);
+            t.animate().scaleX(has ? 1.04f : 1f).scaleY(has ? 1.04f : 1f)
+                    .setDuration(160).setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
         });
         t.setOnClickListener(v -> openDrop(t));
         return t;

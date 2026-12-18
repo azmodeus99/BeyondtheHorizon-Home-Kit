@@ -87,15 +87,192 @@ final class Glass {
         }
         if (!ok) return;
         work.getPixels(px, 0, BW, 0, 0, BW, BH);
-        boxBlur(px, tmp, BW, BH, 7);
-        boxBlur(px, tmp, BW, BH, 7);
-        boxBlur(px, tmp, BW, BH, 6);
+        boxBlur(px, tmp, BW, BH, 14);
+        boxBlur(px, tmp, BW, BH, 14);
+        boxBlur(px, tmp, BW, BH, 12);
         Bitmap out = spare;
         if (out == null) out = Bitmap.createBitmap(BW, BH, Bitmap.Config.ARGB_8888);
         out.setPixels(px, 0, BW, 0, 0, BW, BH);
         spare = blurred;
         blurred = out;
         invalidateAll();
+    }
+
+    private static int backdropToken;
+
+    /** Feeds any Activity's full-screen wallpaper/hero bitmap into the 100% Gaussian blur backdrop cache. */
+    static void setBackdrop(final Bitmap src) {
+        if (src == null || src.isRecycled()) return;
+        final int tok = ++backdropToken;
+        U.IO.execute(() -> {
+            try {
+                Bitmap small = Bitmap.createBitmap(BW, BH, Bitmap.Config.ARGB_8888);
+                Canvas cv = new Canvas(small);
+                int sw = src.getWidth(), sh = src.getHeight();
+                if (sw <= 0 || sh <= 0) { small.recycle(); return; }
+                float scale = Math.max(BW / (float) sw, BH / (float) sh);
+                float dw = sw * scale, dh = sh * scale;
+                float dx = (BW - dw) * 0.5f, dy = (BH - dh) * 0.5f;
+                Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+                cv.drawBitmap(src, null, new RectF(dx, dy, dx + dw, dy + dh), p);
+
+                int[] bpx = new int[BW * BH];
+                int[] btmp = new int[BW * BH];
+                small.getPixels(bpx, 0, BW, 0, 0, BW, BH);
+                // 3-pass heavy separable box blur = smooth 100% Gaussian blur
+                boxBlur(bpx, btmp, BW, BH, 14);
+                boxBlur(bpx, btmp, BW, BH, 14);
+                boxBlur(bpx, btmp, BW, BH, 12);
+                small.setPixels(bpx, 0, BW, 0, 0, BW, BH);
+                U.MAIN.post(() -> {
+                    if (tok != backdropToken) { small.recycle(); return; }
+                    blurred = small;
+                    invalidateAll();
+                });
+            } catch (Throwable ignored) {}
+        });
+    }
+
+    /**
+     * Adaptive pill & button glass drawable supporting both:
+     *  - Gaussian Blur (V.liquidGlass == false): borderless 100% heavy Gaussian blur with matte frost veil.
+     *  - Liquid Glass (V.liquidGlass == true): Apple-style optical glass with subtle lensing refraction,
+     *    saturated clarity, glossy top-edge specular sheen, and a crisp luminous glass rim.
+     */
+    static final class BlurDrawable extends Drawable {
+        private final View host;
+        private final float radius;
+        private final float opacity;
+        private final Paint glassPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private final Paint veilPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint sheenPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint rimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rect = new RectF();
+        private final RectF rimRect = new RectF();
+        private final Matrix m = new Matrix();
+        private final int[] loc = new int[2];
+        private Bitmap shaderBitmap;
+        private BitmapShader shader;
+        private int lastH = -1;
+        private boolean lastLiquid;
+
+        BlurDrawable(View host, float radiusPx) {
+            this(host, radiusPx, 1f);
+        }
+
+        BlurDrawable(View host, float radiusPx, float opacity) {
+            this.host = host;
+            this.radius = radiusPx;
+            this.opacity = Math.max(0.05f, Math.min(1f, opacity));
+            rimPaint.setStyle(Paint.Style.STROKE);
+            rimPaint.setStrokeWidth(Math.max(1f, V.dpf(1.1f)));
+            applyColorFilter(V.liquidGlass);
+            register(host);
+        }
+
+        private void applyColorFilter(boolean liquid) {
+            lastLiquid = liquid;
+            ColorMatrix cm = new ColorMatrix();
+            cm.setSaturation(liquid ? 1.48f : 1.25f);
+            ColorMatrix tone = liquid
+                    ? new ColorMatrix(new float[] {
+                            0.94f, 0, 0, 0, 12,
+                            0, 0.94f, 0, 0, 12,
+                            0, 0, 0.94f, 0, 15,
+                            0, 0, 0, 1, 0})
+                    : new ColorMatrix(new float[] {
+                            0.84f, 0, 0, 0, 14,
+                            0, 0.84f, 0, 0, 14,
+                            0, 0, 0.84f, 0, 16,
+                            0, 0, 0, 1, 0});
+            cm.postConcat(tone);
+            glassPaint.setColorFilter(new ColorMatrixColorFilter(cm));
+            glassPaint.setAlpha(Math.round(255 * this.opacity));
+        }
+
+        @Override public void draw(Canvas c) {
+            Rect b = getBounds();
+            rect.set(b);
+            if (rect.width() <= 0 || rect.height() <= 0) return;
+
+            boolean liquid = V.liquidGlass;
+            if (liquid != lastLiquid) {
+                applyColorFilter(liquid);
+                lastH = -1;
+            }
+
+            Bitmap bl = blurred;
+            if (enabled && bl != null && !bl.isRecycled()) {
+                if (shaderBitmap != bl) {
+                    shaderBitmap = bl;
+                    shader = new BitmapShader(bl, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+                    glassPaint.setShader(shader);
+                }
+                host.getLocationInWindow(loc);
+                float hs = host.getScaleX() == 0 ? 1f : host.getScaleX();
+                float vs = host.getScaleY() == 0 ? 1f : host.getScaleY();
+                m.setScale(U.W / (float) BW, U.H / (float) BH);
+                m.postTranslate(-loc[0], -loc[1]);
+                m.postScale(1f / hs, 1f / vs);
+                if (liquid) {
+                    // Subtle optical lens refraction around the capsule center
+                    m.postScale(0.94f, 0.94f, rect.centerX(), rect.centerY());
+                }
+                shader.setLocalMatrix(m);
+                c.drawRoundRect(rect, radius, radius, glassPaint);
+
+                if (liquid) {
+                    // Clearer, luminous Liquid Glass body + specular sheen + prismatic catchlight rim
+                    veilPaint.setColor(U.alpha(0xFF0E121B, 0.08f * opacity));
+                    c.drawRoundRect(rect, radius, radius, veilPaint);
+                    ensureLiquidShaders(b);
+                    c.drawRoundRect(rect, radius, radius, sheenPaint);
+                    float inset = rimPaint.getStrokeWidth() * 0.5f;
+                    rimRect.set(rect.left + inset, rect.top + inset, rect.right - inset, rect.bottom - inset);
+                    c.drawRoundRect(rimRect, Math.max(0, radius - inset), Math.max(0, radius - inset), rimPaint);
+                } else {
+                    // Pure borderless 100% Gaussian blur with soft matte veil
+                    veilPaint.setColor(U.alpha(0xFF10131C, 0.16f * opacity));
+                    c.drawRoundRect(rect, radius, radius, veilPaint);
+                    veilPaint.setColor(U.alpha(0xFFFFFFFF, 0.095f * opacity));
+                    c.drawRoundRect(rect, radius, radius, veilPaint);
+                }
+            } else {
+                veilPaint.setColor(U.alpha(0xFF1A1E28, (liquid ? 0.34f : 0.40f) * opacity));
+                c.drawRoundRect(rect, radius, radius, veilPaint);
+                if (liquid) {
+                    ensureLiquidShaders(b);
+                    c.drawRoundRect(rect, radius, radius, sheenPaint);
+                    float inset = rimPaint.getStrokeWidth() * 0.5f;
+                    rimRect.set(rect.left + inset, rect.top + inset, rect.right - inset, rect.bottom - inset);
+                    c.drawRoundRect(rimRect, Math.max(0, radius - inset), Math.max(0, radius - inset), rimPaint);
+                }
+            }
+        }
+
+        private void ensureLiquidShaders(Rect b) {
+            if (lastH == b.height()) return;
+            lastH = b.height();
+            sheenPaint.setShader(new LinearGradient(0, b.top, 0, b.bottom,
+                    new int[] {
+                            U.alpha(0xFFFFFFFF, 0.32f * opacity),
+                            U.alpha(0xFFFFFFFF, 0.08f * opacity),
+                            0x00FFFFFF,
+                            U.alpha(0xFFFFFFFF, 0.14f * opacity)},
+                    new float[] {0f, 0.28f, 0.65f, 1f},
+                    Shader.TileMode.CLAMP));
+            rimPaint.setShader(new LinearGradient(0, b.top, 0, b.bottom,
+                    new int[] {
+                            U.alpha(0xFFFFFFFF, 0.72f * Math.max(0.55f, opacity)),
+                            U.alpha(0xFFFFFFFF, 0.14f * Math.max(0.55f, opacity)),
+                            U.alpha(0xFFFFFFFF, 0.34f * Math.max(0.55f, opacity))},
+                    new float[] {0f, 0.52f, 1f},
+                    Shader.TileMode.CLAMP));
+        }
+
+        @Override public void setAlpha(int alpha) {}
+        @Override public void setColorFilter(ColorFilter cf) {}
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
     }
 
     static void register(View v) {

@@ -1,4 +1,4 @@
-name: Build Horizon Home APK
+name: Build BeyondtheHorizon APK
 on:
   push:
     paths: ["launcher/**", ".github/workflows/build-apk.yml"]
@@ -14,7 +14,7 @@ jobs:
         with: { distribution: temurin, java-version: "17" }
       - name: Android SDK pieces
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;34.0.0" "platforms;android-30" >/dev/null
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;34.0.0" "platforms;android-34" >/dev/null
       - name: Build
         run: BUILD_TOOLS=34.0.0 VERSION_CODE=$((100 + ${{ github.run_number }})) launcher/build.sh
       - uses: actions/upload-artifact@v4
@@ -23,5 +23,5 @@ jobs:
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           gh release delete latest -y --cleanup-tag 2>/dev/null || true
-          gh release create latest launcher/build/HorizonHome.apk -t "Horizon Home (latest build)" \
-            -n "Built automatically from commit ${GITHUB_SHA::7}. Install with windows/install-horizon.bat."
+          gh release create latest launcher/build/HorizonHome.apk -t "BeyondtheHorizon - Home Kit (latest build)" \
+            -n "Built automatically from commit ${GITHUB_SHA::7}. Fork of Horizon Home Kit."

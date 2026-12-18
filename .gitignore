@@ -4,4 +4,5 @@ windows/backup/
 windows/platform-tools/
 windows/found-projector.txt
 *.apk
+*.apk.idsig
 launcher/build/

@@ -11,7 +11,8 @@ import android.view.View;
 final class Icon extends View {
     static final int WIFI = 1, WIFI_OFF = 2, ETHERNET = 3, HDMI = 4, GEAR = 5, SLIDERS = 6, WALL = 7,
             SEARCH = 8, PLAY = 9, INFO = 10, PREV = 11, NEXT = 12, EYE = 13, APPS = 14, CHECK = 15, NUVIO = 16,
-            SUN = 17, MOON = 18, CLOUD = 19, RAIN = 20, SHIELD = 21, SHIELD_OFF = 22, CHEVRON_DOWN = 23, GRID4 = 24, ORBIT = 25;
+            SUN = 17, MOON = 18, CLOUD = 19, RAIN = 20, SHIELD = 21, SHIELD_OFF = 22, CHEVRON_DOWN = 23, GRID4 = 24, ORBIT = 25,
+            USER = 26, MUSIC = 27, TRASH = 28, HEART = 29, FOOTBALL = 30, ARROW_LEFT = 31;
 
     private int type;
     private int level = 4;
@@ -180,6 +181,74 @@ final class Icon extends View {
                 path.reset();
                 path.moveTo(10, 8.5f); path.lineTo(16, 12); path.lineTo(10, 15.5f); path.close();
                 c.drawPath(path, fill);
+                break;
+            case USER:
+                c.drawCircle(12, 8.5f, 3.6f, p);
+                path.reset();
+                path.moveTo(5.2f, 19.5f);
+                path.cubicTo(5.8f, 15.4f, 8.5f, 14f, 12f, 14f);
+                path.cubicTo(15.5f, 14f, 18.2f, 15.4f, 18.8f, 19.5f);
+                c.drawPath(path, p);
+                break;
+            case MUSIC:
+                c.drawCircle(7.5f, 17.5f, 2.4f, fill);
+                c.drawCircle(17f, 15.8f, 2.4f, fill);
+                path.reset();
+                path.moveTo(9.6f, 17.2f); path.lineTo(9.6f, 6.4f);
+                path.lineTo(19.1f, 4.6f); path.lineTo(19.1f, 15.5f);
+                c.drawPath(path, p);
+                c.drawLine(9.6f, 10.2f, 19.1f, 8.4f, p);
+                break;
+            case TRASH:
+                c.drawLine(4.5f, 7f, 19.5f, 7f, p);
+                path.reset();
+                path.moveTo(9.2f, 7f); path.lineTo(9.8f, 4.6f);
+                path.lineTo(14.2f, 4.6f); path.lineTo(14.8f, 7f);
+                c.drawPath(path, p);
+                path.reset();
+                path.moveTo(6.6f, 7f); path.lineTo(7.5f, 19.2f);
+                path.quadTo(7.6f, 20.5f, 9f, 20.5f);
+                path.lineTo(15f, 20.5f);
+                path.quadTo(16.4f, 20.5f, 16.5f, 19.2f);
+                path.lineTo(17.4f, 7f);
+                c.drawPath(path, p);
+                c.drawLine(10.2f, 10.5f, 10.5f, 17f, p);
+                c.drawLine(13.8f, 10.5f, 13.5f, 17f, p);
+                break;
+            case HEART:
+                path.reset();
+                path.moveTo(12f, 20.2f);
+                path.cubicTo(6.2f, 16.4f, 3.2f, 12.8f, 3.2f, 8.8f);
+                path.cubicTo(3.2f, 5.8f, 5.5f, 3.8f, 8.3f, 3.8f);
+                path.cubicTo(10.1f, 3.8f, 11.4f, 4.7f, 12f, 6.0f);
+                path.cubicTo(12.6f, 4.7f, 13.9f, 3.8f, 15.7f, 3.8f);
+                path.cubicTo(18.5f, 3.8f, 20.8f, 5.8f, 20.8f, 8.8f);
+                path.cubicTo(20.8f, 12.8f, 17.8f, 16.4f, 12f, 20.2f);
+                path.close();
+                c.drawPath(path, p);
+                break;
+            case FOOTBALL: {
+                // Classic soccer ball / football: outer ring + filled central pentagon + 5 radial seams
+                c.drawCircle(12f, 12f, 9f, p);
+                path.reset();
+                for (int i = 0; i < 5; i++) {
+                    double a = Math.toRadians(-90 + i * 72);
+                    float px = 12f + (float) Math.cos(a) * 3.7f;
+                    float py = 12f + (float) Math.sin(a) * 3.7f;
+                    if (i == 0) path.moveTo(px, py); else path.lineTo(px, py);
+                    float rx = 12f + (float) Math.cos(a) * 8.8f;
+                    float ry = 12f + (float) Math.sin(a) * 8.8f;
+                    c.drawLine(px, py, rx, ry, p);
+                }
+                path.close();
+                c.drawPath(path, fill);
+                break;
+            }
+            case ARROW_LEFT:
+                c.drawLine(19f, 12f, 5.5f, 12f, p);
+                path.reset();
+                path.moveTo(11f, 6.5f); path.lineTo(5.5f, 12f); path.lineTo(11f, 17.5f);
+                c.drawPath(path, p);
                 break;
         }
         c.restore();

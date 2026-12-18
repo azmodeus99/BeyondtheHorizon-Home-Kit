@@ -2,16 +2,34 @@ package com.horizon.home;
 
 import android.accessibilityservice.AccessibilityService;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityEvent;
 
 /**
- * Makes the remote's Home button open Horizon Home (after Veil's HomeButtonService). It only looks at
- * the Home key and at which app's window comes to the front; it never reads screen content.
+ * Makes the remote's Home button open Horizon Home (after Veil's HomeButtonService)
+ * and hosts the system-wide NightFilter overlay (TYPE_ACCESSIBILITY_OVERLAY) so the
+ * blue-light filter & brightness dimmer stay active across every app.
  */
-public class HomeButtonService extends AccessibilityService {
+public class HomeButtonService extends AccessibilityService
+        implements SharedPreferences.OnSharedPreferenceChangeListener {
+
     @Override protected void onServiceConnected() {
         android.util.Log.i("HorizonHomeKey", "connected");
+        U.prefs(this).registerOnSharedPreferenceChangeListener(this);
+        NightFilter.attachService(this);
+    }
+
+    @Override public void onDestroy() {
+        super.onDestroy();
+        try { U.prefs(this).unregisterOnSharedPreferenceChangeListener(this); } catch (Throwable ignored) {}
+        NightFilter.detachService();
+    }
+
+    @Override public void onSharedPreferenceChanged(SharedPreferences p, String key) {
+        if (key != null && key.startsWith("nf_")) {
+            U.MAIN.post(() -> NightFilter.apply(this));
+        }
     }
 
     @Override public boolean onKeyEvent(KeyEvent e) {

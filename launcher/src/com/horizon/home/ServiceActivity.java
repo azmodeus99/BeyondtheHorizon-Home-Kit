@@ -28,9 +28,12 @@ public class ServiceActivity extends Activity {
     private static final float EDGE = 48, TOP_H = 292, BACK_W = 640;
 
     private Streaming.Service svc;
+    private String region;
+    private int loadToken;
     private final ImageView[] back = new ImageView[2];
     private int backFront = -1;
-    private LinearLayout info, grid;
+    private LinearLayout info, grid, regionBar;
+    private final List<LinearLayout> regionPills = new ArrayList<>();
     private ImageView titleLogo;
     private TextView kicker, titleText, meta, desc, status;
     private ScrollView scroll;
@@ -44,6 +47,7 @@ public class ServiceActivity extends Activity {
         U.init(this);
         V.init(this);
         svc = Streaming.find(getIntent().getStringExtra("service"));
+        region = Streaming.savedRegion(this);
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(V.BG);
@@ -109,6 +113,9 @@ public class ServiceActivity extends Activity {
         ip.leftMargin = V.dp(EDGE);
         ip.topMargin = V.dp(34);
 
+        // Top-right Region Selector bar (U.S, U.K, India, South Korea)
+        buildRegionBar(root);
+
         // Rows: their own fixed area below the spotlight.
         scroll = new AnchoredScroll(this);
         scroll.setVerticalScrollBarEnabled(false);
@@ -138,7 +145,103 @@ public class ServiceActivity extends Activity {
         if (svc.logo != null) Img.load(this, svc.logo, V.dp(300), bm -> {
             if (bm != null && shown < 0) { titleLogo.setImageBitmap(bm); titleLogo.setVisibility(View.VISIBLE); titleText.setVisibility(View.GONE); }
         });
-        Streaming.load(this, svc.key, rs -> {
+        loadRegion(false, false);
+    }
+
+    private void buildRegionBar(FrameLayout root) {
+        regionBar = U.row(this);
+        regionBar.setClipChildren(false);
+        regionBar.setClipToPadding(false);
+        regionPills.clear();
+
+        for (int i = 0; i < Streaming.REGIONS.length; i++) {
+            final String code = Streaming.REGIONS[i][0];
+            final String label = Streaming.REGIONS[i][1];
+            final LinearLayout pill = V.pill(this, 30, 12, 12);
+            pill.setId(View.generateViewId());
+            pill.setTag(code);
+
+            View dot = new View(this);
+            dot.setTag("dot");
+            dot.setBackground(V.shape(V.accent(), 3, 0));
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(V.dp(5), V.dp(5));
+            dlp.rightMargin = V.dp(6);
+            pill.addView(dot, dlp);
+
+            TextView tv = V.text(this, label, 11, 600, V.TEXT);
+            tv.setSingleLine(true);
+            int tw = (int) Math.ceil(tv.getPaint().measureText(label)) + V.dp(6);
+            pill.addView(tv, new LinearLayout.LayoutParams(tw, U.WRAP));
+            V.tint(pill, V.TEXT);
+
+            pill.setContentDescription("Region " + label);
+            pill.setOnFocusChangeListener((v, has) -> styleRegionPill(pill, has));
+            pill.setOnClickListener(v -> {
+                if (code.equals(region)) { loadRegion(true, true); return; }
+                region = code;
+                Streaming.saveRegion(this, code);
+                updateRegionPills();
+                loadRegion(true, false);
+            });
+            LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(U.WRAP, V.dp(30));
+            if (i > 0) plp.leftMargin = V.dp(9);
+            regionBar.addView(pill, plp);
+            regionPills.add(pill);
+        }
+
+        // Refresh pill matching exact Home top bar V.pill glass design
+        final LinearLayout refPill = V.pill(this, 30, 11, 11);
+        refPill.setId(View.generateViewId());
+        refPill.setTag("_refresh");
+        TextView rtv = V.text(this, "\u21bb", 13, 700, V.TEXT);
+        rtv.setSingleLine(true);
+        refPill.addView(rtv, new LinearLayout.LayoutParams(V.dp(14), U.WRAP));
+        V.tint(refPill, V.TEXT);
+        refPill.setContentDescription("Refresh lists");
+        refPill.setOnFocusChangeListener((v, has) -> styleRegionPill(refPill, has));
+        refPill.setOnClickListener(v -> loadRegion(true, true));
+        LinearLayout.LayoutParams rplp = new LinearLayout.LayoutParams(U.WRAP, V.dp(30));
+        rplp.leftMargin = V.dp(9);
+        regionBar.addView(refPill, rplp);
+        regionPills.add(refPill);
+
+        updateRegionPills();
+
+        FrameLayout.LayoutParams rlp = U.flp(U.WRAP, U.WRAP, Gravity.TOP | Gravity.END);
+        rlp.topMargin = V.dp(26 + (EDGE - 48) / 2);
+        rlp.rightMargin = V.dp(EDGE);
+        root.addView(regionBar, rlp);
+    }
+
+    private void updateRegionPills() {
+        for (LinearLayout pill : regionPills) {
+            styleRegionPill(pill, pill.hasFocus());
+        }
+    }
+
+    private void styleRegionPill(LinearLayout pill, boolean focused) {
+        boolean active = region.equals(pill.getTag());
+        View dot = pill.findViewWithTag("dot");
+        if (dot != null) {
+            dot.setVisibility(active ? View.VISIBLE : View.GONE);
+            dot.setBackground(V.shape(focused ? V.onThemeColor() : V.themeColor(), 3, 0));
+        }
+        V.stylePill(pill, focused, 15, null);
+    }
+
+    private void loadRegion(final boolean fromPicker, final boolean force) {
+        final int tok = ++loadToken;
+        shown = -1;
+        pending = -1;
+        U.MAIN.removeCallbacks(showPending);
+        status.setText((force ? "Refreshing " : "Loading ") + svc.name + " (" + Streaming.regionLabel(region) + ")\u2026");
+        status.setVisibility(View.VISIBLE);
+        if (fromPicker) {
+            grid.removeAllViews();
+            scroll.scrollTo(0, 0);
+        }
+        Streaming.load(this, svc.key, region, force, rs -> {
+            if (tok != loadToken) return;
             List<Nuvio.Item> list = new ArrayList<>();
             for (Streaming.Row r : rs) list.addAll(r.items);
             items = list;
@@ -148,7 +251,7 @@ public class ServiceActivity extends Activity {
                 return;
             }
             status.setVisibility(View.GONE);
-            buildGrid();
+            buildGrid(fromPicker);
         });
     }
 
@@ -165,21 +268,33 @@ public class ServiceActivity extends Activity {
 
     // ------------------------------------------------------------------ rows
 
-    private void buildGrid() {
+    private void buildGrid(boolean keepRegionFocus) {
         grid.removeAllViews();
         View f = null;
         int base = 0;
+        int activePillId = View.NO_ID;
+        for (LinearLayout pill : regionPills) {
+            if (region.equals(pill.getTag())) { activePillId = pill.getId(); break; }
+        }
+        View firstRow = null;
         for (Streaming.Row r : rows) {
             List<Integer> idx = new ArrayList<>();
             for (int k = 0; k < r.items.size(); k++) idx.add(base + k);
             base += r.items.size();
-            View first = section(r.title, idx);
-            if (f == null) f = first;
+            boolean isFirst = (f == null);
+            View first = section(r.title, idx, r.ranked, isFirst ? activePillId : View.NO_ID);
+            if (f == null) { f = first; firstRow = first; }
         }
-        if (f != null) { final View ff = f; ff.post(ff::requestFocus); }
+        if (firstRow != null) {
+            if (firstRow.getId() == View.NO_ID) firstRow.setId(View.generateViewId());
+            int firstId = firstRow.getId();
+            for (LinearLayout pill : regionPills) pill.setNextFocusDownId(firstId);
+        }
+        if (f != null && !keepRegionFocus) { final View ff = f; ff.post(ff::requestFocus); }
+        else if (!items.isEmpty()) show(0);
     }
 
-    private View section(String title, List<Integer> idx) {
+    private View section(String title, List<Integer> idx, boolean ranked, int upFocusId) {
         if (idx.isEmpty()) return null;
         TextView h = V.text(this, title, 12, 700, V.TEXT);
         LinearLayout.LayoutParams hp = lpm(U.WRAP, U.WRAP, 0, grid.getChildCount() == 0 ? 0 : 10, 0, 0);
@@ -188,9 +303,11 @@ public class ServiceActivity extends Activity {
         HorizontalScrollView hs = new HomeActivity.AnchoredRow(this);
         hs.setHorizontalScrollBarEnabled(false);
         hs.setHorizontalFadingEdgeEnabled(false);
+        hs.setClipChildren(false);
+        hs.setClipToPadding(false);
         hs.setFocusable(false);
         LinearLayout row = U.row(this);
-        row.setPadding(V.dp(EDGE), V.dp(8), V.dp(EDGE), V.dp(10));
+        row.setPadding(V.dp(EDGE), V.dp(12), V.dp(EDGE), V.dp(14));
         hs.addView(row);
         grid.addView(hs, new LinearLayout.LayoutParams(U.MATCH, U.WRAP));
         int ph = V.dp(132), pw = Math.round(ph * 2f / 3f);
@@ -198,12 +315,20 @@ public class ServiceActivity extends Activity {
         for (int k = 0; k < idx.size(); k++) {
             final int i = idx.get(k);
             final Nuvio.Item it = items.get(i);
-            View card = posterCard(it, pw, ph, () -> {
+            View card = posterCard(it, pw, ph, ranked ? (k + 1) : 0, () -> {
                 pending = i;
                 U.MAIN.removeCallbacks(showPending);
                 U.MAIN.postDelayed(showPending, 220);
             });
             card.setOnClickListener(v -> Streaming.open(this, it));
+            card.setOnLongClickListener(v -> {
+                boolean added = WatchlistStore.toggleLocal(this, it);
+                android.widget.Toast.makeText(this,
+                        (added ? "Saved to " : "Removed from ") + "My Watchlist: " + it.title,
+                        android.widget.Toast.LENGTH_SHORT).show();
+                return true;
+            });
+            if (upFocusId != View.NO_ID) card.setNextFocusUpId(upFocusId);
             LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(pw, ph);
             cp.rightMargin = k == idx.size() - 1 ? 0 : V.dp(10);
             row.addView(card, cp);
@@ -212,32 +337,32 @@ public class ServiceActivity extends Activity {
         return first;
     }
 
-    /** Tall poster card; focus lifts it slightly and draws a white outline. */
-    private View posterCard(Nuvio.Item it, int w, int h, Runnable onFocus) {
-        final FrameLayout card = new FrameLayout(this);
-        card.setFocusable(true);
-        card.setFocusableInTouchMode(true);
-        card.setBackground(V.shape(0xFF181A20, 8, 0));
-        card.setClipToOutline(true);
+    /** Tall poster card with pulsating theme-colored OUTER neon glow when focused. */
+    private View posterCard(Nuvio.Item it, int w, int h, int rank, Runnable onFocus) {
+        final V.GlowCard card = new V.GlowCard(this, 8);
+        card.setCardBackgroundColor(0xFF181A20);
         final ImageView iv = new ImageView(this);
         iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        card.addView(iv, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
+        card.body.addView(iv, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
         final TextView t = V.text(this, it.title, 10, 600, U.alpha(V.TEXT, 0.8f));
         t.setGravity(Gravity.CENTER);
         t.setMaxLines(3);
-        card.addView(t, U.flp(U.MATCH, U.WRAP, Gravity.CENTER, 6, 0, 6, 0));
+        card.body.addView(t, U.flp(U.MATCH, U.WRAP, Gravity.CENTER, 6, 0, 6, 0));
         String art = it.posterTall != null ? it.posterTall : it.cardArt();
         Img.load(this, art, w, b -> { if (b != null) { iv.setImageBitmap(b); t.setVisibility(View.GONE); } });
-        final View ring = new View(this);
-        ring.setBackground(V.shape(0x00000000, 8, 0));
-        ((GradientDrawable) ring.getBackground()).setStroke(V.dp(1.5f), V.TEXT);
-        ring.setAlpha(0f);
-        card.addView(ring, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
+        if (rank > 0) {
+            TextView rb = V.text(this, "#" + rank, 9.5f, 800, V.TEXT);
+            rb.setPadding(V.dp(6), V.dp(2), V.dp(6), V.dp(2));
+            rb.setBackground(V.shape(0xCC0B0D14, 6, 0));
+            FrameLayout.LayoutParams rlp = U.flp(U.WRAP, U.WRAP, Gravity.TOP | Gravity.START);
+            rlp.setMargins(V.dp(6), V.dp(6), 0, 0);
+            card.body.addView(rb, rlp);
+        }
         card.setContentDescription(it.title);
         card.setOnFocusChangeListener((v, has) -> {
             v.animate().scaleX(has ? 1.06f : 1f).scaleY(has ? 1.06f : 1f).setDuration(160)
                     .setInterpolator(new DecelerateInterpolator()).start();
-            ring.setAlpha(has ? 1f : 0f);
+            card.setGlowFocused(has);
             if (has) onFocus.run();
         });
         return card;
@@ -275,6 +400,7 @@ public class ServiceActivity extends Activity {
     }
 
     private void showBack(android.graphics.Bitmap bm) {
+        Glass.setBackdrop(bm);
         final int next = backFront < 0 ? 0 : 1 - backFront;
         final int old = backFront;
         ImageView n = back[next];

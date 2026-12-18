@@ -53,7 +53,31 @@ final class Streaming {
     static final class Row {
         final String title;
         final List<Nuvio.Item> items;
-        Row(String title, List<Nuvio.Item> items) { this.title = title; this.items = items; }
+        final boolean ranked;
+        Row(String title, List<Nuvio.Item> items) { this(title, items, false); }
+        Row(String title, List<Nuvio.Item> items, boolean ranked) { this.title = title; this.items = items; this.ranked = ranked; }
+    }
+
+    static final String[][] REGIONS = {
+            {"US", "U.S"},
+            {"GB", "U.K"},
+            {"IN", "India"},
+            {"KR", "South Korea"}
+    };
+
+    static String savedRegion(Context c) {
+        String r = U.prefs(c).getString("svc_region", "US");
+        for (String[] pair : REGIONS) if (pair[0].equals(r)) return r;
+        return "US";
+    }
+
+    static void saveRegion(Context c, String code) {
+        U.prefs(c).edit().putString("svc_region", code).apply();
+    }
+
+    static String regionLabel(String code) {
+        for (String[] pair : REGIONS) if (pair[0].equals(code)) return pair[1];
+        return "U.S";
     }
 
     static final Service[] ALL = {
@@ -146,46 +170,128 @@ final class Streaming {
     }
 
     static void load(Context c, final String key, final Cb cb) {
-        List<Row> hit = mem.get(key);
-        Long at = memAt.get(key);
-        if (hit != null && at != null && System.currentTimeMillis() - at < 6 * 3600_000L) { cb.done(hit); return; }
+        load(c, key, savedRegion(c), false, cb);
+    }
+
+    static void load(Context c, final String key, final String regionCode, final Cb cb) {
+        load(c, key, regionCode, false, cb);
+    }
+
+    static void load(Context c, final String key, final String regionCode, final boolean force, final Cb cb) {
+        final String reg = TextUtils.isEmpty(regionCode) ? "US" : regionCode;
+        final String cacheKey = key + ":" + reg;
+        if (!force) {
+            List<Row> hit = mem.get(cacheKey);
+            Long at = memAt.get(cacheKey);
+            if (hit != null && at != null && System.currentTimeMillis() - at < 60 * 60_000L) { cb.done(hit); return; }
+        }
         final Context app = c.getApplicationContext();
         U.IO.execute(() -> {
-            List<Row> rows = loadSync(app, key);
+            List<Row> rows = loadSync(app, key, reg, force);
             U.MAIN.post(() -> cb.done(rows));
         });
     }
 
-    static synchronized List<Row> loadSync(Context c, String key) {
+    static synchronized List<Row> loadSync(Context c, String key, String regionCode, boolean force) {
         Service s = find(key);
+        String reg = TextUtils.isEmpty(regionCode) ? s.region : regionCode;
         String tk = tmdbKey(c);
         List<Row> rows = new ArrayList<>();
-        if (!TextUtils.isEmpty(tk)) rows = tmdbRows(c, s, tk);
+        if (!TextUtils.isEmpty(tk)) rows = tmdbRows(c, s, tk, reg, force);
+        if (rows.isEmpty() && !TextUtils.isEmpty(tk) && !reg.equals(s.region)) {
+            rows = tmdbRows(c, s, tk, s.region, force);
+        }
         if (rows.isEmpty() && s.hasCatalog()) rows = catalogRows(c, s);
         if (!rows.isEmpty()) {
-            mem.put(key, rows);
-            memAt.put(key, System.currentTimeMillis());
+            String cacheKey = key + ":" + reg;
+            mem.put(cacheKey, rows);
+            memAt.put(cacheKey, System.currentTimeMillis());
         }
         return rows;
     }
 
-    // ---------------------------------------------------------------- TMDB (same sources as Nuvio)
+    // ---------------------------------------------------------------- TMDB (region-aware live rows)
 
-    private static List<Row> tmdbRows(Context c, Service s, String k) {
+    private static List<Row> tmdbRows(Context c, Service s, String k, String reg, boolean force) {
         List<Row> rows = new ArrayList<>();
         String base = "https://api.themoviedb.org/3";
-        String prov = "&with_watch_providers=" + Uri.encode(s.providers) + "&watch_region=" + s.region;
-        if (s.tmdbList > 0) add(rows, "Top 10 Movies", parseTmdb(cachedGet(c, base + "/list/" + s.tmdbList + "?api_key=" + k, "items"), "movie", s));
-        add(rows, "Popular Series", parseTmdb(cachedGet(c, base + "/discover/tv?api_key=" + k + prov + "&sort_by=popularity.desc&vote_count.gte=25", "results"), "series", s));
-        add(rows, "Popular Movies", parseTmdb(cachedGet(c, base + "/discover/movie?api_key=" + k + prov + "&sort_by=popularity.desc&vote_count.gte=25", "results"), "movie", s));
-        add(rows, "New Series", parseTmdb(cachedGet(c, base + "/discover/tv?api_key=" + k + prov + "&sort_by=first_air_date.desc&vote_count.gte=5", "results"), "series", s));
-        add(rows, "New Movies", parseTmdb(cachedGet(c, base + "/discover/movie?api_key=" + k + prov + "&sort_by=primary_release_date.desc&vote_count.gte=5&without_genres=99", "results"), "movie", s));
-        add(rows, "Top Rated", parseTmdb(cachedGet(c, base + "/discover/movie?api_key=" + k + prov + "&sort_by=vote_average.desc&vote_count.gte=300", "results"), "movie", s));
+        String providers = ("disney".equals(s.key) && "IN".equals(reg)) ? "337|122|2336" : s.providers;
+        String prov = "&with_watch_providers=" + Uri.encode(providers) + "&watch_region=" + reg
+                + "&with_watch_monetization_types=flatrate";
+        String today = new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(new java.util.Date());
+        String regName = regionLabel(reg);
+
+        // 1. Current Top 10 movies in <Region>
+        List<Nuvio.Item> topMovies = parseTmdb(cachedGet(c, base + "/discover/movie?api_key=" + k + prov
+                + "&sort_by=popularity.desc&vote_count.gte=15&without_genres=99", "results", force), "movie", s);
+        add(rows, "Current Top 10 movies in " + regName, topN(topMovies, 10), true);
+
+        // 2. Current Top 10 series in <Region>
+        List<Nuvio.Item> topSeries = parseTmdb(cachedGet(c, base + "/discover/tv?api_key=" + k + prov
+                + "&sort_by=popularity.desc&vote_count.gte=10&without_genres=99", "results", force), "series", s);
+        add(rows, "Current Top 10 series in " + regName, topN(topSeries, 10), true);
+
+        // 3. New series (released up to today)
+        add(rows, "New series", parseTmdb(cachedGet(c, base + "/discover/tv?api_key=" + k + prov
+                + "&sort_by=first_air_date.desc&first_air_date.lte=" + today + "&vote_count.gte=5&without_genres=99", "results", force), "series", s), false);
+
+        // 4. New movies (released up to today)
+        add(rows, "New movies", parseTmdb(cachedGet(c, base + "/discover/movie?api_key=" + k + prov
+                + "&sort_by=primary_release_date.desc&primary_release_date.lte=" + today + "&vote_count.gte=5&without_genres=99", "results", force), "movie", s), false);
+
+        // 5. Top rated of all time (interleaved top-rated movies & series)
+        List<Nuvio.Item> bestMovies = parseTmdb(cachedGet(c, base + "/discover/movie?api_key=" + k + prov
+                + "&sort_by=vote_average.desc&vote_count.gte=300&without_genres=99", "results", force), "movie", s);
+        List<Nuvio.Item> bestSeries = parseTmdb(cachedGet(c, base + "/discover/tv?api_key=" + k + prov
+                + "&sort_by=vote_average.desc&vote_count.gte=200&without_genres=99", "results", force), "series", s);
+        add(rows, "Top rated of all time", interleave(bestMovies, bestSeries, 20), false);
+
+        // 6. Documentaries (movies + docuseries)
+        List<Nuvio.Item> docMovies = parseTmdb(cachedGet(c, base + "/discover/movie?api_key=" + k + prov
+                + "&with_genres=99&sort_by=popularity.desc&vote_count.gte=10", "results", force), "movie", s);
+        List<Nuvio.Item> docSeries = parseTmdb(cachedGet(c, base + "/discover/tv?api_key=" + k + prov
+                + "&with_genres=99&sort_by=popularity.desc&vote_count.gte=5", "results", force), "series", s);
+        add(rows, "Documentaries", interleave(docMovies, docSeries, 20), false);
+
+        // 7. Reality shows (prefer modern reality series first, fall back to all-time if sparse)
+        List<Nuvio.Item> reality = parseTmdb(cachedGet(c, base + "/discover/tv?api_key=" + k + prov
+                + "&with_genres=10764&first_air_date.gte=2018-01-01&sort_by=popularity.desc&vote_count.gte=3", "results", force), "series", s);
+        if (reality.size() < 6) {
+            reality = parseTmdb(cachedGet(c, base + "/discover/tv?api_key=" + k + prov
+                    + "&with_genres=10764&sort_by=popularity.desc&vote_count.gte=2", "results", force), "series", s);
+        }
+        add(rows, "Reality shows", reality, false);
+
+        // 8. Regional (popular movies & series originating from the selected region)
+        List<Nuvio.Item> regMovies = parseTmdb(cachedGet(c, base + "/discover/movie?api_key=" + k + prov
+                + "&with_origin_country=" + reg + "&sort_by=popularity.desc&vote_count.gte=5&without_genres=99", "results", force), "movie", s);
+        List<Nuvio.Item> regSeries = parseTmdb(cachedGet(c, base + "/discover/tv?api_key=" + k + prov
+                + "&with_origin_country=" + reg + "&sort_by=popularity.desc&vote_count.gte=5&without_genres=99", "results", force), "series", s);
+        add(rows, "Regional", interleave(regMovies, regSeries, 20), false);
+
         return rows;
     }
 
+    private static List<Nuvio.Item> topN(List<Nuvio.Item> list, int n) {
+        return list.size() <= n ? list : new ArrayList<>(list.subList(0, n));
+    }
+
+    private static List<Nuvio.Item> interleave(List<Nuvio.Item> a, List<Nuvio.Item> b, int max) {
+        List<Nuvio.Item> out = new ArrayList<>();
+        int ia = 0, ib = 0;
+        while (out.size() < max && (ia < a.size() || ib < b.size())) {
+            if (ia < a.size()) out.add(a.get(ia++));
+            if (out.size() < max && ib < b.size()) out.add(b.get(ib++));
+        }
+        return out;
+    }
+
     private static void add(List<Row> rows, String title, List<Nuvio.Item> items) {
-        if (!items.isEmpty()) rows.add(new Row(title, items));
+        add(rows, title, items, false);
+    }
+
+    private static void add(List<Row> rows, String title, List<Nuvio.Item> items, boolean ranked) {
+        if (!items.isEmpty()) rows.add(new Row(title, items, ranked));
     }
 
     private static List<Nuvio.Item> parseTmdb(JSONArray arr, String fallbackType, Service s) {
@@ -217,15 +323,89 @@ final class Streaming {
         return out;
     }
 
-    /** Title logo (the film's own wordmark) from TMDB, if there is one. */
+    /** Title logo (the film's own PNG wordmark) from TMDB, resolving tmdbId by title/intent if needed. */
     static String tmdbLogo(Context c, Nuvio.Item it) {
         String k = tmdbKey(c);
-        if (TextUtils.isEmpty(k) || it.tmdbId == 0) return null;
-        JSONArray logos = cachedGet(c, "https://api.themoviedb.org/3/" + ("series".equals(it.type) ? "tv" : "movie") + "/" + it.tmdbId
-                + "/images?api_key=" + k + "&include_image_language=en,null", "logos");
+        if (TextUtils.isEmpty(k) || it == null) return null;
+        if (it.tmdbId == 0) resolveTmdbId(c, it, k);
+        if (it.tmdbId == 0) return null;
+        String mt = "series".equals(it.type) ? "tv" : "movie";
+        JSONArray logos = cachedGet(c, "https://api.themoviedb.org/3/" + mt + "/" + it.tmdbId
+                + "/images?api_key=" + k + "&include_image_language=en,hi,null", "logos");
         if (logos == null || logos.length() == 0) return null;
-        JSONObject best = logos.optJSONObject(0);
-        return best == null ? null : "https://image.tmdb.org/t/p/w500" + best.optString("file_path");
+        String bestPath = null;
+        double bestScore = -1;
+        for (int pass = 0; pass <= 1; pass++) {
+            for (int i = 0; i < logos.length(); i++) {
+                JSONObject l = logos.optJSONObject(i);
+                if (l == null) continue;
+                String fp = l.optString("file_path", "");
+                if (TextUtils.isEmpty(fp) || !fp.toLowerCase(java.util.Locale.ROOT).endsWith(".png")) continue;
+                String lang = l.optString("iso_639_1", "");
+                if (pass == 0 && !"en".equals(lang)) continue;
+                double sc = l.optDouble("vote_average", 0) + l.optInt("vote_count", 0) * 0.02;
+                if (sc > bestScore) { bestScore = sc; bestPath = fp; }
+            }
+            if (bestPath != null) break;
+        }
+        return bestPath == null ? null : "https://image.tmdb.org/t/p/w500" + bestPath;
+    }
+
+    /** Resolve TMDB id + media type for Continue Watching items that only have title/intentUri. */
+    private static void resolveTmdbId(Context c, Nuvio.Item it, String k) {
+        boolean preferTv = !TextUtils.isEmpty(it.episode) || "series".equals(it.type);
+        // 1. Check intentUri for an embedded tmdb:ID or IMDb ttID
+        if (!TextUtils.isEmpty(it.intentUri)) {
+            java.util.regex.Matcher tm = java.util.regex.Pattern.compile("(?i)(?:tmdb[:/]|/(?:movie|series|tv)/tmdb:)(\\d+)").matcher(it.intentUri);
+            if (tm.find()) {
+                try {
+                    it.tmdbId = Long.parseLong(tm.group(1));
+                    if (TextUtils.isEmpty(it.type)) {
+                        it.type = (preferTv || it.intentUri.toLowerCase(java.util.Locale.ROOT).contains("series")
+                                || it.intentUri.toLowerCase(java.util.Locale.ROOT).contains("/tv/")) ? "series" : "movie";
+                    }
+                    return;
+                } catch (Throwable ignored) {}
+            }
+            java.util.regex.Matcher im = java.util.regex.Pattern.compile("(tt\\d{6,})").matcher(it.intentUri);
+            if (im.find()) {
+                String imdb = im.group(1);
+                String url = "https://api.themoviedb.org/3/find/" + imdb + "?api_key=" + k + "&external_source=imdb_id";
+                JSONArray mArr = cachedGet(c, url, preferTv ? "tv_results" : "movie_results");
+                String foundType = preferTv ? "series" : "movie";
+                if (mArr == null || mArr.length() == 0) {
+                    mArr = cachedGet(c, url, preferTv ? "movie_results" : "tv_results");
+                    foundType = preferTv ? "movie" : "series";
+                }
+                if (mArr != null && mArr.length() > 0) {
+                    long id = mArr.optJSONObject(0).optLong("id", 0);
+                    if (id > 0) { it.tmdbId = id; it.type = foundType; return; }
+                }
+            }
+        }
+        // 2. Fall back to TMDB /search/multi by title
+        if (TextUtils.isEmpty(it.title)) return;
+        String q = Uri.encode(it.title.trim());
+        JSONArray res = cachedGet(c, "https://api.themoviedb.org/3/search/multi?api_key=" + k + "&language=en-US&query=" + q, "results");
+        if (res == null || res.length() == 0) return;
+        long fbId = 0;
+        String fbType = null;
+        for (int i = 0; i < Math.min(5, res.length()); i++) {
+            JSONObject o = res.optJSONObject(i);
+            if (o == null) continue;
+            String mt = o.optString("media_type", "");
+            if (!"movie".equals(mt) && !"tv".equals(mt)) continue;
+            long id = o.optLong("id", 0);
+            if (id <= 0) continue;
+            String mapped = "tv".equals(mt) ? "series" : "movie";
+            if (fbId == 0) { fbId = id; fbType = mapped; }
+            if ((preferTv && "tv".equals(mt)) || (!preferTv && "movie".equals(mt))) {
+                it.tmdbId = id;
+                it.type = mapped;
+                return;
+            }
+        }
+        if (fbId > 0) { it.tmdbId = fbId; it.type = fbType; }
     }
 
     // ---------------------------------------------------------------- public catalog fallback
@@ -291,10 +471,14 @@ final class Streaming {
     // ---------------------------------------------------------------- http + disk cache
 
     private static JSONArray cachedGet(Context c, String url, String arrayKey) {
+        return cachedGet(c, url, arrayKey, false);
+    }
+
+    private static JSONArray cachedGet(Context c, String url, String arrayKey, boolean force) {
         try {
             File f = Img.file(c, "json:" + url);
             String body = null;
-            boolean fresh = f.exists() && System.currentTimeMillis() - f.lastModified() < 6 * 3600_000L;
+            boolean fresh = !force && f.exists() && System.currentTimeMillis() - f.lastModified() < 60 * 60_000L;
             if (!fresh) {
                 body = get(url);
                 if (body != null) try (FileOutputStream o = new FileOutputStream(f)) { o.write(body.getBytes("UTF-8")); }
